@@ -64,9 +64,18 @@ def homes() -> set[Path]:
     return {h for h in out if h.is_absolute() and h != Path("/")}
 
 
+def same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def too_broad(d: Path) -> bool:
-    """/, $HOME or any directory that contains $HOME."""
-    return d == Path("/") or any(h.is_relative_to(d) for h in homes())
+    """/, $HOME or any directory that contains $HOME, also under another spelling (case-insensitive
+    filesystems, as on macOS)."""
+    return d == Path("/") or any(h.is_relative_to(d) or any(same_file(a, d) for a in (h, *h.parents))
+                                 for h in homes())
 
 
 def opt_dirs(base: str = "/opt") -> list[Path]:
@@ -192,7 +201,9 @@ class Sandbox:
 
     def writable(self, p: str) -> Path:
         full = self.path(p)
-        if not self.git_write and set(full.relative_to(self.root).parts[:1]) & set(PROTECTED):
+        top = full.relative_to(self.root).parts[:1]
+        if not self.git_write and top and (top[0].casefold() in PROTECTED        # .GIT is .git on macOS
+                                           or any(same_file(self.root / top[0], self.root / p) for p in PROTECTED)):
             raise SandboxError(f"access denied: {p} is protected (.git is read-only)")
         return full
 

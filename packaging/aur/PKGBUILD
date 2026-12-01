@@ -2,7 +2,7 @@
 # Builds the released tag. Keep it out of the top directory: makepkg works in src/,
 # where the program is.
 pkgname=hermeticus
-pkgver=0.9.9
+pkgver=0.9.10
 pkgrel=1
 pkgdesc="Lightweight terminal coding agent for local models (llama.cpp, Ollama)"
 arch=('any')

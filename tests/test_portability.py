@@ -294,3 +294,25 @@ def test_scan_sends_the_key_only_to_the_configured_server(monkeypatch):
     monkeypatch.setattr(srv, "LLAMA_PORTS", (8080, 8081))
     asyncio.run(srv.scan("http://127.0.0.1:8081/", headers={"Authorization": "Bearer k"}))
     assert [u for u, h in seen.items() if h] == ["http://127.0.0.1:8081"] and len(seen) == 3
+
+
+# ---------------------------------------------------------------- case-insensitive filesystems (macOS)
+def test_git_is_protected_under_other_spellings(ws):
+    sb = Sandbox(ws)
+    for p in (".git/config", ".GIT/config", ".Git/hooks/pre-commit"):
+        with pytest.raises(SandboxError):
+            sb.writable(p)
+    (ws / "alias").symlink_to(ws / ".git")               # resolves to .git
+    with pytest.raises(SandboxError):
+        sb.writable("alias/config")
+    assert sb.writable(".gitignore") and sb.writable("src/git")
+
+
+def test_home_is_refused_under_another_spelling(tmp_path, monkeypatch):
+    home = tmp_path / "Home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    real = os.path.samefile
+    monkeypatch.setattr(sandbox.os.path, "samefile", lambda a, b: real(str(a).replace("/HOME", "/Home"),
+                                                                       str(b).replace("/HOME", "/Home")))
+    assert sandbox.too_broad(tmp_path / "HOME") and not sandbox.too_broad(tmp_path / "Home" / "x")

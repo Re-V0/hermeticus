@@ -1,0 +1,69 @@
+# Publishes a release: for a v* tag, builds and tests every package (build.yml) and attaches them
+# to a GitHub release. Can be run again by hand for an existing tag; it then replaces the files.
+
+name: Release packages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build, for example v0.9.10'
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  # A tag whose files still carry the previous version would publish packages named wrongly.
+  check:
+    name: Version matches the tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TAG }}
+      - name: Compare version numbers
+        run: |
+          version="${TAG#v}"
+          grep -qx "version = \"${version}\"" pyproject.toml || { echo "pyproject.toml is not at ${version}"; exit 1; }
+          grep -qx "pkgver=${version}" packaging/aur/PKGBUILD || { echo "PKGBUILD is not at ${version}"; exit 1; }
+
+  build:
+    needs: check
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+      # Release notes = the tagged commit's message, minus its subject and trailers.
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git log -1 --format=%b | grep -vE '^(Co-Authored-By|Claude-Session):' > notes.md
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          ls -l dist
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Hermeticus ${TAG#v}" --notes-file notes.md --verify-tag
+          fi

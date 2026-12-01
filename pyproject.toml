@@ -1,6 +1,6 @@
 [project]
 name = "hermeticus"
-version = "0.9.9"
+version = "0.9.10"
 description = "Token-frugal terminal coding agent for local llama.cpp models"
 readme = "README.md"
 license = "MPL-2.0"
@@ -26,6 +26,7 @@ build-backend = "hatchling.build"
 packages = ["src/hermeticus"]
 
 [tool.hatch.build.targets.sdist]
+exclude = ["assets/angel"]      # the drawing kit: in the repository, not in the package
 include = ["src", "tests", "scripts", "assets", "packaging", "docs", "README.md", "LICENSE", "pyproject.toml", "uv.lock"]
 
 [dependency-groups]

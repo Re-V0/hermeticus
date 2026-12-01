@@ -1,0 +1,280 @@
+# Builds, packages and tests Hermeticus on every system it is released for.
+#
+# Runs on every push to main and to ci/* branches (as a check: nothing is published), and is
+# called by release.yml for a tag, which attaches the packages to the GitHub release.
+#
+# Every package is installed the way a user does it, and the tests run against what it installed.
+
+name: Build
+
+on:
+  push:
+    branches: [main, 'ci/**']
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit or tag to build'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  REF: ${{ inputs.ref || github.sha }}
+  LANG: C.UTF-8
+
+jobs:
+  payload:
+    name: Program and libraries
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REF }}
+
+      - id: version
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)" >> "$GITHUB_OUTPUT"
+
+      # testlib holds pytest, apart from the program, so that a package can be tested without it.
+      - name: Build
+        run: |
+          pipx install uv
+          sh packaging/release/payload.sh payload
+          uv export --frozen --only-group dev --no-emit-project --quiet -o dev.txt
+          python3 -m pip install --quiet --require-hashes --no-compile --target testlib -r dev.txt
+          tar -cf payload.tar payload testlib
+          uv build --out-dir dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: payload
+          path: payload.tar
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-python
+          path: dist/*.whl
+          if-no-files-found: error
+
+  linux-packages:
+    name: deb and rpm
+    needs: payload
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REF }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: payload
+      - name: Package
+        env:
+          VERSION: ${{ needs.payload.outputs.version }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q rpm
+          tar -xf payload.tar
+          sh packaging/release/deb.sh "$VERSION" payload out
+          sh packaging/release/rpm.sh "$VERSION" payload out
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-linux
+          path: out/*
+          if-no-files-found: error
+
+  linux-test:
+    name: ${{ matrix.label }}
+    needs: linux-packages
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Debian 13, image: 'debian:13' }
+          - { label: Ubuntu 24.04, image: 'ubuntu:24.04' }
+          - { label: Ubuntu 26.04, image: 'ubuntu:26.04' }
+          - { label: Fedora 43, image: 'fedora:43' }
+          - { label: Fedora 44, image: 'fedora:44' }
+    # Privileged: bubblewrap makes its own namespaces inside the container.
+    container:
+      image: ${{ matrix.image }}
+      options: --privileged
+    steps:
+      - name: Install tools
+        run: |
+          if command -v apt-get; then
+            apt-get update -q
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends ca-certificates git procps sudo
+          else
+            dnf install -y -q --setopt=install_weak_deps=False git procps-ng sudo findutils tar
+          fi
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REF }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: payload
+      - uses: actions/download-artifact@v8
+        with:
+          name: pkg-linux
+          path: out
+
+      - name: Install the package
+        run: |
+          if command -v apt-get; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ./out/hermeticus_*_all.deb
+          else
+            dnf install -y ./out/hermeticus-*.noarch.rpm
+          fi
+          hermeticus --version
+          test -f /usr/lib/systemd/user/hermeticus-server@.service
+          test -d /usr/lib/hermeticus/hermeticus/__pycache__
+
+      # As an ordinary user, with the sandbox tests required rather than skipped. The runner's
+      # kernel denies user namespaces to ordinary users; this one lives only for this job.
+      - name: Test what it installed
+        run: |
+          sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          tar -xf payload.tar testlib
+          useradd -m tester
+          mkdir /home/tester/t
+          cp -R tests testlib /home/tester/t/
+          chown -R tester: /home/tester/t
+          cd /home/tester/t
+          sudo -u tester -H env LANG=C.UTF-8 HERMETICUS_TEST_BWRAP=1 PYTHONDONTWRITEBYTECODE=1 \
+            PYTHONPATH=/usr/lib/hermeticus:/home/tester/t/testlib python3 -m pytest -q -p no:cacheprovider tests
+
+      - name: Remove the package
+        run: |
+          if command -v apt-get; then apt-get remove -y hermeticus; else dnf remove -y hermeticus; fi
+          test ! -e /usr/lib/hermeticus
+
+  arch:
+    name: Arch Linux
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+      options: --privileged
+    steps:
+      - name: Install build tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git sudo procps-ng python-pytest \
+            python-textual python-httpx bubblewrap hicolor-icon-theme python-build python-installer python-hatchling
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REF }}
+          path: repo
+      # The PKGBUILD builds a release tag. Here it builds this exact checkout instead, so a push
+      # is tested before any tag for its version exists. makepkg refuses to run as root.
+      - name: Build, test, package
+        run: |
+          sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          git config --global --add safe.directory '*'
+          commit=$(git -C repo rev-parse HEAD)
+          mkdir pkgbuild
+          sed "s|^source=.*|source=(\"hermeticus::git+file://$PWD/repo#commit=$commit\")|" \
+            repo/packaging/aur/PKGBUILD > pkgbuild/PKGBUILD
+          grep -q "#commit=$commit" pkgbuild/PKGBUILD
+          useradd -m builder
+          chown -R builder: repo pkgbuild
+          cp -R pkgbuild repo /home/builder/
+          chown -R builder: /home/builder
+          sed -i "s|git+file://[^#]*|git+file:///home/builder/repo|" /home/builder/pkgbuild/PKGBUILD
+          cd /home/builder/pkgbuild
+          sudo -u builder -H env LANG=C.UTF-8 HERMETICUS_TEST_BWRAP=1 makepkg --noconfirm
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp hermeticus-[0-9]*-any.pkg.tar.zst "$GITHUB_WORKSPACE/out/"
+      - name: Install the package
+        run: |
+          pacman -U --noconfirm out/*.pkg.tar.zst
+          hermeticus --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-arch
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error
+
+  macos:
+    name: macOS
+    needs: payload
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REF }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: payload
+      - name: Package
+        env:
+          VERSION: ${{ needs.payload.outputs.version }}
+        run: |
+          tar -xf payload.tar
+          sh packaging/release/macos.sh "$VERSION" payload out
+      - name: Test the package
+        run: |
+          mkdir "$HOME/unpacked"
+          tar -C "$HOME/unpacked" -xzf out/*.tar.gz
+          ln -s "$HOME"/unpacked/*/bin/hermeticus "$HOME/hermeticus-link"
+          "$HOME/hermeticus-link" --version
+          lib=$(echo "$HOME"/unpacked/*/lib/hermeticus)
+          python3 --version
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$lib:$PWD/testlib" python3 -m pytest -q -p no:cacheprovider tests
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-macos
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  freebsd:
+    name: FreeBSD ${{ matrix.release }}
+    needs: payload
+    runs-on: ubuntu-latest
+    # A package records the FreeBSD major version it was built on, and pkg refuses one built for
+    # another major version.
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['14', '15']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.REF }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: payload
+      - name: Package and test in a FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: ${{ matrix.release }}
+          sync: rsync
+          copyback: true
+          envs: 'VERSION'
+          prepare: |
+            pkg install -y python3 git bash
+          run: |
+            set -e
+            tar -xf payload.tar
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
+            major=$(freebsd-version -u | cut -d. -f1)
+            sh packaging/release/freebsd.sh "$version" payload out
+            mv "out/hermeticus-$version.pkg" "out/hermeticus-$version-freebsd$major.pkg"
+            pkg add "out/hermeticus-$version-freebsd$major.pkg"
+            hermeticus --version
+            pw useradd tester -m
+            mkdir /home/tester/t
+            cp -R tests testlib /home/tester/t/
+            chown -R tester /home/tester/t
+            su -l tester -c 'cd t && env LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/usr/local/lib/hermeticus:testlib python3 -m pytest -q -p no:cacheprovider tests'
+            pkg delete -y hermeticus
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-freebsd${{ matrix.release }}
+          path: out/*.pkg
+          if-no-files-found: error

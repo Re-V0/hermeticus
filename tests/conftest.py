@@ -63,4 +63,18 @@ def server():
     srv.shutdown()
 
 
-requires_bwrap = pytest.mark.skipif(not shutil.which("bwrap"), reason="bubblewrap not installed")
+def _bwrap_problem() -> str:
+    """Why tests that run sandboxed commands cannot run here. HERMETICUS_TEST_BWRAP=1 (CI) runs them
+    anyway, so that a broken sandbox fails instead of being skipped."""
+    if os.environ.get("HERMETICUS_TEST_BWRAP"):
+        return ""
+    if not shutil.which("bwrap"):
+        return "bubblewrap not installed"
+    import tempfile
+    from hermeticus.sandbox import Sandbox
+    with tempfile.TemporaryDirectory() as d:
+        return Sandbox(Path(d)).problem()
+
+
+_PROBLEM = _bwrap_problem()
+requires_bwrap = pytest.mark.skipif(bool(_PROBLEM), reason=_PROBLEM or "bubblewrap")
