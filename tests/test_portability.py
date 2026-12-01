@@ -188,6 +188,12 @@ def test_pid_for_port_on_freebsd(monkeypatch):
     assert srv.pid_for_port(8080) == os.getpid()              # the first is not a process of ours
 
 
+def test_command_line_on_freebsd(monkeypatch):
+    monkeypatch.setattr(srv.sys, "platform", "freebsd15")
+    monkeypatch.setattr(srv, "_tool_output", lambda *a: "llama-server\0-m\0my model.gguf\0" if a[0] == "sysctl" else "")
+    assert srv.cmdline(1) == ["llama-server", "-m", "my model.gguf"]
+
+
 def test_listening_port_without_proc(monkeypatch, server):
     monkeypatch.setattr(srv, "has_proc", lambda: False)
     assert srv.port_listening(int(server.rsplit(":", 1)[1])) and not srv.port_listening(1)

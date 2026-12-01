@@ -86,7 +86,7 @@ def test_usage_and_context_views(ws, server, monkeypatch):
     monkeypatch.setattr(srv, "gpu_power", lambda: [("RTX 4050", 30.0), ("AMD APU", 20.0)])
 
     async def main():
-        app = HermeticusApp(Config(url=server, workdir=str(ws), energy_currency="zł", energy_price=1.2, usage_daily_tokens=100000))
+        app = HermeticusApp(Config(url=server, workdir=str(ws), energy_currency="zł", nerd_font=True, energy_price=1.2, usage_daily_tokens=100000))
         async with app.run_test(size=(150, 44)) as pilot:
             await pilot.pause(0.5)
             p = app.query_one("#prompt")

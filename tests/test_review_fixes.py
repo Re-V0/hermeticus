@@ -128,7 +128,8 @@ def test_waits_for_a_loading_llama_server_instead_of_switching_to_ollama(ws, oll
                 assert await until(pilot, lambda: app.online and not app.busy and not app.queue, 10)
                 assert app.agent.server.backend == "llama.cpp" and app.cfg.url == f"http://127.0.0.1:{port}"
                 assert "using Ollama" not in infos(app)
-                assert await until(pilot, lambda: any(m["role"] == "assistant" for m in app.agent.messages))
+                assert await until(pilot, lambda: not app.busy
+                                   and any(m["role"] == "assistant" for m in app.agent.messages))
         asyncio.run(main())
     finally:
         proc.kill()
