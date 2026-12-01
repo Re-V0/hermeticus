@@ -87,7 +87,7 @@ def test_prompt_typed_while_an_ollama_profile_loads_goes_to_ollama(ws, ollama, m
     real_ready = srv._ollama_ready
 
     async def slow_ready(*a, **k):
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(3.0)
         await real_ready(*a, **k)
     monkeypatch.setattr(srv, "_ollama_ready", slow_ready)
 
@@ -147,10 +147,10 @@ def test_enable_refuses_ports_held_by_invisible_or_ollama_services(ollama, monke
     srv.SERVERS_PATH.write_text(f'[profiles.llm]\nbin = "/bin/sh"\nmodel = "{model}"\nport = 9333\n'
                                 f'[profiles.qwen]\nbackend = "ollama"\nurl = "{ollama}"\nmodel = "qwen-mock:7b"\n')
     monkeypatch.setattr(srv, "pid_for_port", lambda port: 0)
-    monkeypatch.setattr(srv, "listening_inodes", lambda port: {"4242"})        # e.g. root's ollama.service
+    monkeypatch.setattr(srv, "port_listening", lambda port: True)              # e.g. root's ollama.service
     ok, msg = srv.enable("llm")
     assert not ok and "another user" in msg
-    monkeypatch.setattr(srv, "listening_inodes", lambda port: set())
+    monkeypatch.setattr(srv, "port_listening", lambda port: False)
     ok, msg = srv.enable("qwen")
     assert not ok and "already runs" in msg
     assert not any(c[0] == "enable" for c in calls)

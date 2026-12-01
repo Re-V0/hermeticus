@@ -282,7 +282,7 @@ def test_the_offer_can_be_turned_off_for_good(ws, home):
         assert not title(app) and "/setup" in infos(app)
     run_app(ws, quiet, setup_offer=False)
     run_app(ws, quiet, server_autostart="never")
-    run_app(ws, quiet, url=f"http://127.0.0.2:{free_port()}")         # not this computer: its owner starts it
+    run_app(ws, quiet, url=f"http://0.0.0.0:{free_port()}")         # not this computer: its owner starts it
 
 
 def test_ollama_without_models_says_what_to_do(ws, home, monkeypatch):

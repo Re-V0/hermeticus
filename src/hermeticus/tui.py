@@ -2572,7 +2572,7 @@ class HermeticusApp(App):
         pid = self._stop_target(p)
         unit = await asyncio.to_thread(srv.unit_of, pid) if pid and not srv.running(name) else ""
         how = (f"systemd unit {unit} is stopped for it and started again afterwards" if unit else
-               "the server is stopped for it (VRAM) and started again afterwards")
+               "server is stopped for it (VRAM) and started again afterwards")
         if not await self._confirm(
                 f"Benchmark {n_cfg} configurations of '{name}' with llama-bench? The {how}; Esc stops the "
                 f"benchmark.", "Run it"):

@@ -26,7 +26,7 @@ from .agent import Agent
 from .config import Config
 from .logo import LOGO
 from .markup import escape
-from .sandbox import too_broad
+from .sandbox import same_file, too_broad
 
 PROJECT_ROOTS = ("Projects", "projects", "src", "code", "dev", "repos", "git", "work", "Documents/Projects")
 
@@ -158,9 +158,11 @@ def find_projects() -> list[tuple[str, str]]:
         if w not in found and _usable(Path(w)):
             found[w] = f"recent · {s['title'][:40]}"
     extra: dict[str, str] = {}
+    seen: list[Path] = []
     for root in [home / r for r in PROJECT_ROOTS] + [home]:
-        if not root.is_dir():
+        if not root.is_dir() or any(same_file(root, s) for s in seen):     # projects is Projects on macOS
             continue
+        seen.append(root)
         try:
             entries = sorted(os.scandir(root), key=lambda e: e.name.lower())
         except OSError:

@@ -8,6 +8,7 @@
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -225,9 +226,9 @@ def test_profile_problems_and_argv(mock_bin, tmp_path):
 
 def test_start_wait_stop_and_cli(mock_bin, capsys):
     b, model = mock_bin
-    port = free_port()
+    port, false = free_port(), shutil.which("false")
     write_profiles(f'default = "mock"\n[profiles.mock]\nbin = "{b}"\nmodel = "{model}"\nport = {port}\n'
-                   f'args = ["--jinja"]\n[profiles.broken]\nbin = "/bin/false"\nmodel = "{model}"\nport = {free_port()}\n')
+                   f'args = ["--jinja"]\n[profiles.broken]\nbin = "{false}"\nmodel = "{model}"\nport = {free_port()}\n')
     profs = srv.profiles()
     assert srv.default_profile() == "mock" and set(profs) == {"mock", "broken"}
     pid = srv.start(profs["mock"])

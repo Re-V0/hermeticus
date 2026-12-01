@@ -144,7 +144,7 @@ jobs:
           tar -xf payload.tar testlib
           useradd -m tester
           mkdir /home/tester/t
-          cp -R tests testlib /home/tester/t/
+          cp -R tests testlib packaging /home/tester/t/
           chown -R tester: /home/tester/t
           cd /home/tester/t
           sudo -u tester -H env LANG=C.UTF-8 HERMETICUS_TEST_BWRAP=1 PYTHONDONTWRITEBYTECODE=1 \
@@ -269,7 +269,7 @@ jobs:
             hermeticus --version
             pw useradd tester -m
             mkdir /home/tester/t
-            cp -R tests testlib /home/tester/t/
+            cp -R tests testlib packaging /home/tester/t/
             chown -R tester /home/tester/t
             su -l tester -c 'cd t && env LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/usr/local/lib/hermeticus:testlib python3 -m pytest -q -p no:cacheprovider tests'
             pkg delete -y hermeticus

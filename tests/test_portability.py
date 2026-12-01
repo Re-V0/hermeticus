@@ -90,7 +90,7 @@ def test_opt_shows_only_root_installed_software(tmp_path, monkeypatch):
     def lstat(self):
         st = list(real(self))
         st[4] = 1000 if self.name == "mine" else 0
-        st[0] = 0o40777 if self.name == "open" else st[0]
+        st[0] = st[0] & ~0o777 | (0o777 if self.name == "open" else 0o755)       # whatever the umask is
         return os.stat_result(st)
     monkeypatch.setattr(Path, "lstat", lstat)
     assert [d.name for d in sandbox.opt_dirs(str(tmp_path))] == ["cuda"]
@@ -179,6 +179,13 @@ def test_processes_without_proc(monkeypatch):
     finally:
         p.kill()
         p.wait()
+
+
+def test_pid_for_port_on_freebsd(monkeypatch):
+    out = f"nobody mock 999999 3 tcp4 127.0.0.1:8080 *:*\nu python {os.getpid()} 4 tcp4 127.0.0.1:8080 *:*\n"
+    monkeypatch.setattr(srv, "has_proc", lambda: False)
+    monkeypatch.setattr(srv, "_tool_output", lambda *a: out if a[0] == "sockstat" else "")
+    assert srv.pid_for_port(8080) == os.getpid()              # the first is not a process of ours
 
 
 def test_listening_port_without_proc(monkeypatch, server):

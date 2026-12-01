@@ -163,7 +163,17 @@ def pid_for_port(port: int, proc: str = "/proc") -> int:
     """PID of the process listening on the port, if it is ours to inspect (0 otherwise)."""
     if not has_proc():
         first = _tool_output("lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t").split()
-        return int(first[0]) if first and first[0].isdigit() else 0
+        if first and first[0].isdigit():
+            return int(first[0])
+        for line in _tool_output("sockstat", "-46lq", "-P", "tcp", "-p", str(port)).splitlines():    # FreeBSD
+            parts = line.split()                 # USER COMMAND PID FD PROTO LOCAL FOREIGN
+            if len(parts) > 2 and parts[2].isdigit():
+                try:
+                    os.kill(int(parts[2]), 0)    # only a process that is ours
+                    return int(parts[2])
+                except OSError:
+                    continue
+        return 0
     inodes = listening_inodes(port)
     if not inodes:
         return 0
