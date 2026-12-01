@@ -1,0 +1,16 @@
+# Hermeticus model server as a systemd user service, one instance per profile in
+# ~/.config/hermeticus/servers.toml:
+#   hermeticus server enable PROFILE     (= systemctl --user enable --now hermeticus-server@PROFILE)
+#   hermeticus server disable PROFILE
+[Unit]
+Description=Hermeticus model server (profile %i)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hermeticus serve %i
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

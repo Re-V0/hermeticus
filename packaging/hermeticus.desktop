@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hermeticus
+GenericName=Coding Agent
+Comment=Token-frugal terminal coding agent for local llama.cpp models
+Exec=hermeticus
+Icon=hermeticus
+Terminal=true
+Categories=Development;ConsoleOnly;
+Keywords=ai;agent;llm;llama;code;terminal;

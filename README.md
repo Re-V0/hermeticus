@@ -1,0 +1,171 @@
+<p align="center"><img src="assets/logo.svg" width="220" alt="Hermeticus"></p>
+
+# Hermeticus
+
+A lightweight terminal coding agent, made mainly for local models.
+
+OpenCode annoyed me. It felt big, and with a local model you pay for that: the whole prompt has to be read before the first word comes out. So I made my own harness, with a short prompt, eight tools and actual sandboxing.
+
+I haven't benchmarked it against other agents, so I'm not claiming it's faster or better. It's light and it does what I made it for. If that's what you want, use it.
+
+Supports [llama.cpp](https://github.com/ggml-org/llama.cpp), [Ollama](https://ollama.com) and other OpenAI-compatible endpoints (with limited functionality).
+
+![Starting a model server in a narrow terminal](assets/screenshots/start.png)
+
+![A session: the model at work, with the sidebar](assets/screenshots/session.png)
+
+## Features
+
+- Minimal system prompt (~700 characters) and eight tools.
+- Prompt cache reuse, including between sessions.
+- The agent stays in the project directory, its shell runs in bubblewrap.
+- Build, auto-accept edits and read-only planning modes.
+- File editing, searching and shell execution.
+- Automatic syntax checks after edits.
+- Session persistence and context compaction.
+- Undo, git diff and commit integration.
+- Context, token, GPU memory and energy usage statistics.
+- Model server management and benchmarking.
+- Image attachments for multimodal models.
+- Custom commands, hooks and themes.
+
+## Requirements
+
+- Linux
+- Python >= 3.11
+- Bubblewrap
+- A model with tool calling support
+- llama-server, Ollama or a compatible API endpoint
+
+Optional: `ripgrep`, Nerd Font, `wl-clipboard` or `xclip`.
+
+Without bubblewrap, shell execution is disabled.
+
+macOS might work without shell execution, but I haven't tested it. Windows is not supported.
+
+## Installation
+
+Using [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv tool install .
+```
+
+Arch Linux:
+
+```sh
+./packaging/arch/build.sh --nocheck
+sudo pacman -U packaging/arch/hermeticus-*.pkg.tar.zst
+```
+
+## Usage
+
+```sh
+hermeticus ~/code/project
+```
+
+Or simply run `hermeticus` inside your project directory.
+
+Hermeticus detects running local model servers. `/setup` can find local GGUF models and configure llama-server, including context size and memory requirements.
+
+Nothing is downloaded or started without your confirmation.
+
+### CLI
+
+```sh
+hermeticus . -p "Explain main.py"
+hermeticus . -c
+hermeticus . --plan
+```
+
+### Commands
+
+| Command    | Function                          |
+| ---------- | --------------------------------- |
+| `/setup`   | Configure a local model server    |
+| `/model`   | Switch model                      |
+| `/server`  | Manage model servers              |
+| `/ctx`     | Change context size               |
+| `/context` | Context usage                     |
+| `/usage`   | Session statistics                |
+| `/bench`   | Benchmark server configurations   |
+| `/undo`    | Revert last turn                  |
+| `/diff`    | Show changes                      |
+| `/commit`  | Generate and confirm a git commit |
+| `/resume`  | Resume a session                  |
+| `/cd`      | Change project                    |
+| `/add-dir` | Add a read-only directory         |
+| `/help`    | Everything else                   |
+
+Custom commands can be defined as Markdown files in `.hermeticus/commands/`.
+
+## Sandboxing
+
+I wanted the agent to work on a project, not have unrestricted access to my entire filesystem.
+
+- File operations are restricted to the project directory.
+- Shell commands run inside bubblewrap.
+- Network access is disabled by default.
+- Environment variables are cleared, except for a short list such as `PATH` and `LANG`.
+- Additional directories and toolchains can be mounted read-only.
+- `.git` is read-only unless explicitly permitted.
+- No unrestricted execution mode.
+
+The sandbox is not an absolute security guarantee. System directories such as `/etc` and `/sys` remain readable. Hermeticus itself and the model server run outside the sandbox.
+
+## Configuration
+
+`~/.config/hermeticus/config.toml`
+
+```toml
+url = "http://127.0.0.1:8080"
+approve = "ask"
+sandbox = "strict"
+effort = "low"
+auto_compact = 0.80
+server_autostart = "ask"
+theme = "native"
+```
+
+Full configuration is available in [config.py](src/hermeticus/config.py).
+
+Server profiles are stored in `~/.config/hermeticus/servers.toml`.
+
+API keys can be passed using `HERMETICUS_API_KEY`.
+
+## Data and privacy
+
+```
+~/.config/hermeticus/
+~/.local/share/hermeticus/
+~/.local/state/hermeticus/
+```
+
+Sessions, statistics and prompt caches are stored locally and unencrypted. Saved caches can take several GB of disk space.
+
+Hermeticus itself communicates only with the model server, and checks local ports (8080-8090, 11434) to find one. No telemetry, update checks or automatic downloads.
+
+## Limitations
+
+- Ollama doesn't expose the tokenizer and cache interfaces required for some features.
+- Intel GPU statistics are implemented but untested on actual hardware.
+- Developed on Arch Linux. Other distributions haven't been properly tested.
+- It's made for my own setup first.
+
+## Tests
+
+```sh
+uv run pytest
+```
+
+No actual model required.
+
+## Support
+
+[buymeacoffee.com/re_v0](https://buymeacoffee.com/re_v0)
+
+## License
+
+[MPL-2.0](LICENSE).
+
+Copyright (c) 2026 re-v0.

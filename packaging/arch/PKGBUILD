@@ -1,0 +1,40 @@
+# Local Arch/CachyOS package for Hermeticus.
+# Build with ./build.sh (it creates the source tarball from the working tree and runs makepkg).
+pkgname=hermeticus
+pkgver=0.9.9
+pkgrel=1
+pkgdesc="Token-frugal terminal coding agent for local llama.cpp models (sandboxed, Claude Code-style TUI)"
+arch=('any')
+license=('MPL-2.0')
+depends=('python' 'python-textual' 'python-httpx' 'bubblewrap' 'hicolor-icon-theme')
+makedepends=('python-build' 'python-installer' 'python-hatchling')
+checkdepends=('python-pytest')
+optdepends=('ripgrep: faster grep tool and @file completion'
+            'llama.cpp: local model server (llama-server)'
+            'wl-clipboard: /copy on Wayland terminals without OSC 52')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  PYTHONPATH=src python -m pytest -q tests
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+  install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+  install -Dm644 assets/logo.svg "$pkgdir/usr/share/pixmaps/$pkgname.svg"
+  install -Dm644 packaging/hermeticus.desktop "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 "packaging/hermeticus-server@.service" "$pkgdir/usr/lib/systemd/user/hermeticus-server@.service"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  if [ -f docs/README-draft.md ]; then
+    install -Dm644 docs/README-draft.md "$pkgdir/usr/share/doc/$pkgname/README-draft.md"
+  fi
+}

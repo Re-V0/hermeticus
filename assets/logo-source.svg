@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 240" width="400" height="240">
+  <title>Hermeticus: talaria, the winged sandals of Hermes</title>
+  <defs>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e9bf62"/>
+      <stop offset="1" stop-color="#b8862f"/>
+    </linearGradient>
+    <linearGradient id="feather" x1="1" y1="1" x2="0" y2="0">
+      <stop offset="0" stop-color="#c9d6e2"/>
+      <stop offset="1" stop-color="#f4f1ea"/>
+    </linearGradient>
+  </defs>
+  <!-- wing: four feathers rising up and back from the ankle -->
+  <g fill="url(#feather)" stroke="#8ea3b8" stroke-width="3" stroke-linejoin="round">
+    <path d="M118 120 C 96 112, 60 118, 30 138 C 62 140, 88 140, 112 134 Z"/>
+    <path d="M120 112 C 92 94, 52 86, 14 96 C 46 114, 82 126, 114 128 Z"/>
+    <path d="M124 104 C 100 72, 62 50, 18 46 C 48 78, 84 106, 116 122 Z"/>
+    <path d="M130 98 C 114 56, 84 22, 44 6 C 66 46, 92 86, 120 116 Z"/>
+  </g>
+  <!-- sole -->
+  <path d="M96 176 L320 176 Q378 176 378 196 Q378 214 320 214 L104 214 Q72 214 72 195 Q72 176 96 176 Z"
+        fill="url(#gold)" stroke="#8a6220" stroke-width="4"/>
+  <!-- heel cup -->
+  <path d="M102 178 C 94 146, 96 106, 126 94 L152 94 C 146 124, 150 156, 166 178 Z" fill="url(#gold)" stroke="#8a6220" stroke-width="4"/>
+  <!-- straps -->
+  <g stroke="#8a6220" stroke-width="16" stroke-linecap="round" fill="none">
+    <path d="M144 112 L276 178"/>
+    <path d="M150 146 L330 180"/>
+    <path d="M212 178 L176 104"/>
+  </g>
+  <g stroke="url(#gold)" stroke-width="10" stroke-linecap="round" fill="none">
+    <path d="M144 112 L276 178"/>
+    <path d="M150 146 L330 180"/>
+    <path d="M212 178 L176 104"/>
+  </g>
+  <!-- ankle band -->
+  <rect x="96" y="104" width="62" height="18" rx="9" fill="#8a6220"/>
+  <circle cx="127" cy="113" r="5" fill="#f4f1ea"/>
+</svg>

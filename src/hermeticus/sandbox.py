@@ -1,0 +1,274 @@
+# Copyright (c) 2026 re-v0
+# SPDX-License-Identifier: MPL-2.0
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+"""Sandbox: the agent is ALWAYS confined to its workspace directory.
+
+File tools: every path is resolved (symlinks included) and must stay inside the workspace.
+Shell: bubblewrap with a minimal view of the system:
+  * allow-list view of the filesystem: only system dirs (/usr, /etc, /sys, software root installed in
+    /opt, package databases from /var) are mounted, read-only, so compilers and interpreters work.
+    Everything else (/home, /mnt, /media, other drives, other projects, dotfiles, keys) simply does
+    not exist;
+  * /tmp, /run and the rest of /var are empty private tmpfs;
+  * HOME is an empty, writable, throw-away tmpfs wherever it lives (/home/x, /var/home/x on ostree
+    systems, /opt/x, ...): it is masked after the system dirs (tool caches work, nothing persists);
+  * selected toolchain dirs (~/.cargo, ~/.rustup, ...) are mounted read-only so builds still work;
+  * the workspace is the only persistent writable path; its .git is read-only by default
+    (a writable .git/config or hook would run code OUTSIDE the sandbox on your next git command);
+  * environment is cleared (no API keys or tokens leak) and only a small whitelist is passed;
+  * all namespaces are unshared; network only in 'net' mode.
+There is deliberately no "off" mode. Where bubblewrap is missing or cannot create namespaces, the
+shell is disabled; commands never run unsandboxed.
+"""
+from __future__ import annotations
+
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+MODES = ("strict", "net")
+# NixOS: the store and profiles only. /nix/var also holds the daemon socket, which builds outside the sandbox.
+SYSTEM_RO = ("/usr", "/etc", "/sys", "/nix/store", "/nix/var/nix/profiles")
+SYSTEM_LINKS = ("/bin", "/sbin", "/lib", "/lib64", "/lib32")
+PRIVATE_TMP = ("/tmp", "/var", "/run")
+# Never all of /var: it holds home directories (ostree), mail, databases and other people's files.
+VAR_RO = ("/var/lib/pacman/local", "/var/lib/dpkg", "/var/lib/rpm", "/var/lib/alternatives", "/var/db/pkg",
+          "/var/db/repos", "/var/cache/fontconfig", "/var/lib/texmf", "/var/lib/ghc")
+RUN_LINKS = ("/run/current-system",)         # NixOS: PATH points here
+DEFAULT_RO_PATHS = ("~/.cargo/bin", "~/.cargo/registry", "~/.rustup", "~/.local/bin", "~/.local/share/uv",
+                    "~/.local/lib", "~/.nvm", "~/.bun", "~/.deno", "~/go/bin", "~/.pyenv", "~/.npm-global",
+                    "~/.ghcup", "~/.sdkman")
+ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL", "TZ", "CARGO_HOME",
+            "RUSTUP_HOME", "GOPATH", "JAVA_HOME", "VIRTUAL_ENV")
+PROTECTED = (".git",)        # never writable by file tools (see module docstring)
+
+
+class SandboxError(Exception):
+    pass
+
+
+def homes() -> set[Path]:
+    """Every spelling of the user's home directory ($HOME, the passwd entry, symlinks resolved)."""
+    out = {Path.home()}
+    try:
+        out.add(Path(pwd.getpwuid(os.getuid()).pw_dir))
+    except KeyError:                             # a uid without a passwd entry (containers)
+        pass
+    out |= {h.resolve() for h in out}
+    return {h for h in out if h.is_absolute() and h != Path("/")}
+
+
+def too_broad(d: Path) -> bool:
+    """/, $HOME or any directory that contains $HOME."""
+    return d == Path("/") or any(h.is_relative_to(d) for h in homes())
+
+
+def opt_dirs(base: str = "/opt") -> list[Path]:
+    """Software in /opt (CUDA, ROCm, vendor SDKs): entries installed by root that nobody else may write.
+    A home directory or project that lives in /opt belongs to its user and is left out."""
+    try:
+        entries = sorted(Path(base).iterdir())
+    except OSError:
+        return []
+    out = []
+    for e in entries:
+        try:
+            st = e.lstat()
+        except OSError:
+            continue
+        if e.is_dir() and not e.is_symlink() and st.st_uid == 0 and not st.st_mode & 0o022 \
+                and os.access(e, os.R_OK | os.X_OK):
+            out.append(e)
+    return out
+
+
+def install_hint(os_release: str = "/etc/os-release") -> str:
+    """How to install bubblewrap on this system."""
+    if sys.platform != "linux":
+        return "it exists only for Linux, so on this system the agent works without a shell (file tools still do)"
+    ids = ""
+    try:
+        for line in Path(os_release).read_text().splitlines():
+            key, _, value = line.partition("=")
+            if key in ("ID", "ID_LIKE"):
+                ids += " " + value.strip().strip("\"'")
+    except OSError:
+        pass
+    known = set(ids.split())
+    for names, cmd in ((("nixos",), "add pkgs.bubblewrap to your packages"),
+                       (("arch",), "sudo pacman -S bubblewrap"),
+                       (("debian", "ubuntu"), "sudo apt install bubblewrap"),
+                       (("fedora", "rhel", "centos"), "sudo dnf install bubblewrap"),
+                       (("suse", "opensuse"), "sudo zypper install bubblewrap"),
+                       (("alpine",), "doas apk add bubblewrap"),
+                       (("void",), "sudo xbps-install bubblewrap"),
+                       (("gentoo",), "sudo emerge sys-apps/bubblewrap")):
+        if known & set(names):
+            return f"install it: {cmd}"
+    return "install the package `bubblewrap`"
+
+
+def explain(stderr: str) -> str:
+    """bwrap's own error in words a user can act on."""
+    err = (stderr.strip().splitlines() or ["bwrap failed"])[-1].removeprefix("bwrap: ")
+    low = err.lower()
+    if "uid map" in low or "namespace" in low or "loopback" in low or "operation not permitted" in low:
+        return (f"this system does not let bwrap create a sandbox ({err}); on Ubuntu 24.04+ load the AppArmor "
+                f"profile for bwrap (package apparmor-profiles), in a container allow user namespaces")
+    return f"bwrap does not work here ({err})"
+
+
+class Sandbox:
+    def __init__(self, root: Path, mode: str = "strict", git_write: bool = False,
+                 ro_paths: tuple[str, ...] | list[str] = DEFAULT_RO_PATHS):
+        self.root = root.resolve()
+        if too_broad(self.root):
+            raise SandboxError(f"refusing to use {self.root} as the workspace: pick a project directory")
+        if not self.root.is_dir():
+            raise SandboxError(f"workspace does not exist: {self.root}")
+        self.mode = mode if mode in MODES else "strict"
+        self.git_write = git_write
+        self.ro_paths = ro_paths
+        self.extra: list[Path] = []          # /add-dir: extra directories the agent may READ (never write)
+        self.bwrap = shutil.which("bwrap")
+        self._probe: str | None = None       # result of the trial run: None = not tried, "" = works
+
+    def problem(self, retry: bool = False) -> str:
+        """Why shell commands cannot run here, or ''. The sandbox is tried once for real: an installed
+        bwrap still fails where the system blocks user namespaces."""
+        if not self.bwrap:
+            return f"bubblewrap (bwrap) is not installed; {install_hint()}"
+        if self._probe is None or (retry and self._probe):
+            try:
+                r = subprocess.run(self.argv("exit 0"), capture_output=True, text=True, errors="replace",
+                                   timeout=10, env=self.env(), cwd=self.root, stdin=subprocess.DEVNULL)
+                self._probe = "" if r.returncode == 0 else explain(r.stderr)
+            except (OSError, subprocess.SubprocessError) as e:
+                self._probe = f"bwrap does not work here ({e})"
+        return self._probe
+
+    def describe(self) -> str:
+        base = self.mode if not self.problem() else \
+            f"{self.mode} ({'no bwrap' if not self.bwrap else 'bwrap blocked by the system'}: shell disabled)"
+        return base + (f" + {len(self.extra)} read-only dir{'s' * (len(self.extra) != 1)}" if self.extra else "")
+
+    def add_ro(self, p: str | Path) -> Path:
+        """Let the agent read another directory (file tools and shell, read-only). Same rules as the
+        workspace itself: never / or $HOME, and it must exist."""
+        d = Path(p).expanduser()
+        d = (d if d.is_absolute() else self.root / d).resolve()
+        if too_broad(d):
+            raise SandboxError(f"refusing to expose {d}: add a specific project directory")
+        if not d.is_dir():
+            raise SandboxError(f"not a directory: {d}")
+        if d.is_relative_to(self.root):
+            raise SandboxError(f"{d} is already inside the workspace")
+        if d not in self.extra:
+            self.extra.append(d)
+        return d
+
+    def remove_ro(self, p: str | Path) -> bool:
+        d = Path(p).expanduser().resolve()
+        if d in self.extra:
+            self.extra.remove(d)
+            return True
+        return False
+
+    # ---- file tools ----
+    def path(self, p: str, read: bool = False) -> Path:
+        """Resolve a tool-supplied path. Anything outside the workspace is refused, always; with
+        read=True the /add-dir directories are allowed too (they are never writable)."""
+        raw = Path(str(p).strip() or ".").expanduser()
+        full = (raw if raw.is_absolute() else self.root / raw).resolve()
+        if full.is_relative_to(self.root) or (read and any(full.is_relative_to(e) for e in self.extra)):
+            return full
+        raise SandboxError(f"access denied: {p} is outside the workspace ({self.root})")
+
+    def writable(self, p: str) -> Path:
+        full = self.path(p)
+        if not self.git_write and set(full.relative_to(self.root).parts[:1]) & set(PROTECTED):
+            raise SandboxError(f"access denied: {p} is protected (.git is read-only)")
+        return full
+
+    def inside(self, p: Path, read: bool = False) -> bool:
+        try:
+            full = p.resolve()
+        except OSError:
+            return False
+        return full.is_relative_to(self.root) or (read and any(full.is_relative_to(e) for e in self.extra))
+
+    # ---- shell ----
+    def command(self, cmd: str) -> list[str]:
+        if why := self.problem(retry=True):
+            raise SandboxError(f"the shell is disabled: {why}")
+        return self.argv(cmd)
+
+    def shell(self) -> str:
+        """bash when the sandbox can see one, else /bin/sh (Alpine; NixOS has bash only in its profile)."""
+        visible = SYSTEM_RO + SYSTEM_LINKS + RUN_LINKS
+        for c in ("/bin/bash", "/usr/bin/bash", shutil.which("bash") or ""):
+            if c and os.access(c, os.X_OK) and any(Path(c).is_relative_to(v) for v in visible):
+                return c
+        return "/bin/sh"
+
+    def argv(self, cmd: str) -> list[str]:
+        """The bwrap command line for a shell command (see the module docstring for what it exposes)."""
+        home = Path.home()
+        args = [str(self.bwrap)]
+        for d in SYSTEM_RO:
+            if Path(d).is_dir():
+                args += ["--ro-bind", d, d]
+        for d in SYSTEM_LINKS:                       # on Arch these are symlinks into /usr
+            if Path(d).is_symlink():
+                args += ["--symlink", os.readlink(d), d]
+            elif Path(d).is_dir():
+                args += ["--ro-bind", d, d]
+        args += ["--dev", "/dev", "--proc", "/proc"]
+        for d in PRIVATE_TMP:
+            args += ["--tmpfs", d]
+        args += ["--dir", "/var/tmp", "--symlink", "/run", "/var/run"]
+        for d in RUN_LINKS:
+            if Path(d).is_symlink():
+                args += ["--symlink", os.readlink(d), d]
+        for d in [Path(v) for v in VAR_RO if Path(v).is_dir()] + opt_dirs():
+            args += ["--ro-bind", str(d), str(d)]
+        # The home directory is never visible, even when it lives inside a mounted system dir.
+        for h in sorted(homes()):
+            if any(h.is_relative_to(d) for d in SYSTEM_RO + ("/opt",)) and h.is_dir():
+                args += ["--tmpfs", str(h)]
+        args += ["--dir", str(home)]                 # empty, writable, discarded after the command
+        for ro in self.ro_paths:
+            src = Path(ro).expanduser()
+            if src.exists() and not src.resolve().is_relative_to(self.root):
+                args += ["--ro-bind", str(src), str(src)]
+        if self.mode == "net":
+            args += ["--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]
+            dns = Path("/etc/resolv.conf").resolve()     # NetworkManager, resolvconf, WSL keep it elsewhere
+            if not any(dns.is_relative_to(d) for d in ("/etc", "/run/systemd/resolve")):
+                args += ["--ro-bind-try", str(dns), str(dns)]
+        for d in self.extra:                         # /add-dir: visible, read-only
+            args += ["--ro-bind", str(d), str(d)]
+        args += ["--bind", str(self.root), str(self.root)]
+        if not self.git_write and (self.root / ".git").exists():
+            args += ["--ro-bind", str(self.root / ".git"), str(self.root / ".git")]
+        args += ["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
+        if self.mode == "net":
+            args += ["--share-net"]
+        for k, v in self.env().items():
+            args += ["--setenv", k, v]
+        args += ["--chdir", str(self.root)]
+        return args + [self.shell(), "-c", cmd]
+
+    def env(self) -> dict[str, str]:
+        """Whitelisted environment. Also used for the bwrap process itself: bwrap's own init becomes
+        PID 1 in the sandbox, and /proc/1/environ would otherwise expose the parent's full env."""
+        env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
+        env.update(HOME=str(Path.home()), TERM="dumb", NO_COLOR="1", PAGER="cat", GIT_PAGER="cat",
+                   TMPDIR="/tmp", PWD=str(self.root))
+        return env
