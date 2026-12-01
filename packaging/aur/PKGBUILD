@@ -1,0 +1,44 @@
+# Maintainer: re-v0
+# Builds the released tag. Keep it out of the top directory: makepkg works in src/,
+# where the program is.
+pkgname=hermeticus
+pkgver=0.9.9
+pkgrel=1
+pkgdesc="Lightweight terminal coding agent for local models (llama.cpp, Ollama)"
+arch=('any')
+url="https://github.com/Re-V0/hermeticus"
+license=('MPL-2.0')
+depends=('python' 'python-textual' 'python-httpx' 'bubblewrap' 'hicolor-icon-theme')
+makedepends=('git' 'python-build' 'python-installer' 'python-hatchling')
+checkdepends=('python-pytest')
+optdepends=('ripgrep: faster grep tool and @file completion'
+            'llama.cpp: local model server (llama-server)'
+            'ollama: local model server'
+            'wl-clipboard: copying and pasting images on Wayland'
+            'xclip: pasting images on X11')
+# A git tag, not the release tarball: the tarball contains this PKGBUILD, so
+# its checksum could never be written into the PKGBUILD of the same tag.
+source=("$pkgname::git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+build() {
+    cd "$pkgname"
+    python -m build --wheel --no-isolation
+}
+
+check() {
+    # Fake servers only: no model and no network.
+    cd "$pkgname"
+    PYTHONPATH=src python -m pytest -q tests
+}
+
+package() {
+    cd "$pkgname"
+    python -m installer --destdir="$pkgdir" dist/*.whl
+    install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+    install -Dm644 assets/logo.svg "$pkgdir/usr/share/pixmaps/$pkgname.svg"
+    install -Dm644 packaging/hermeticus.desktop "$pkgdir/usr/share/applications/$pkgname.desktop"
+    install -Dm644 "packaging/hermeticus-server@.service" "$pkgdir/usr/lib/systemd/user/hermeticus-server@.service"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
