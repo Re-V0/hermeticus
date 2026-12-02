@@ -177,6 +177,32 @@ def available_memory() -> int:
     return (int(m.group(1)) << 10) + sum(g.total - g.used for g in srv.gpus() if g.total and not g.shared)
 
 
+HOST_CACHE = 2 << 30                    # llama-server's prompt cache in RAM when --cache-ram is not set (rough)
+
+
+def profile_need(p: "srv.Profile") -> int:
+    """Rough memory a profile's server will take: the model file(s), its KV cache at the profile's
+    context, the host prompt cache and some overhead. 0 when it cannot be told (Ollama, -hf, no GGUF)."""
+    if p.backend != "llama.cpp" or not p.model:
+        return 0
+    m = load_model(Path(p.model).expanduser())
+    if not m:
+        return 0
+    f = srv.parse_flags(p.args)
+    ctx = p.ctx or min(m.train_ctx or MAX_AUTO_CTX, MAX_AUTO_CTX)
+    kv = m.shape.kv_bytes(ctx, str(f.get("--cache-type-k", "f16")), str(f.get("--cache-type-v", "f16")),
+                          "--swa-full" in f) if m.shape else 0
+    cram = f.get("--cache-ram", f.get("-cram"))
+    host = int(cram) << 20 if isinstance(cram, str) and cram.isdigit() else HOST_CACHE
+    return m.size + kv + host + OVERHEAD
+
+
+def profile_fits(p: "srv.Profile") -> tuple[bool | None, int, int]:
+    """(fits, needed, free) for starting a profile now; fits is None when either is unknown."""
+    need, have = profile_need(p), available_memory()
+    return (None if not need or not have else need <= have), need, have
+
+
 def contexts(m: Model) -> list[int]:
     """Context sizes to offer: up to what the model was trained for."""
     top = m.train_ctx or MAX_AUTO_CTX

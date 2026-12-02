@@ -684,3 +684,49 @@ def test_enable_writes_a_unit_for_pip_installs_and_respects_other_servers(mock_b
 def test_packaged_unit_runs_serve():
     text = (Path(__file__).parent.parent / "packaging" / "hermeticus-server@.service").read_text()
     assert "ExecStart=/usr/bin/hermeticus serve %i" in text and "WantedBy=default.target" in text
+
+
+def test_autostart_is_seamless_when_the_model_fits(ws, mock_bin, monkeypatch):
+    """server_autostart = auto: no question when the profile fits in free memory; a question with the
+    numbers when it does not."""
+    from hermeticus import setup
+    from hermeticus.tui import HermeticusApp, PickerScreen
+    b, model = mock_bin
+    port = free_port()
+    write_profiles(f'default = "mock"\n[profiles.mock]\nbin = "{b}"\nmodel = "{model}"\nport = {port}\n')
+    monkeypatch.setattr(srv, "LLAMA_PORTS", (port,))
+    monkeypatch.setattr(srv, "gpus", lambda *a: [])
+
+    async def until(pilot, cond, t=15.0):
+        for _ in range(int(t / 0.1)):
+            if cond():
+                return True
+            await pilot.pause(0.1)
+        return False
+
+    async def main(fits):
+        monkeypatch.setattr(setup, "profile_fits", lambda p: (fits, 19 << 30, 17 << 30))
+        app = HermeticusApp(Config(url=f"http://127.0.0.1:{port}", workdir=str(ws)))
+        async with app.run_test(size=(150, 44)) as pilot:
+            if fits:
+                assert await until(pilot, lambda: app.online)
+                assert not isinstance(app.screen, PickerScreen)
+            else:
+                assert await until(pilot, lambda: isinstance(app.screen, PickerScreen))
+                assert "19.0 GB" in app.screen.title_text and "17.0 GB is free" in app.screen.title_text
+                await pilot.press("down", "enter")                   # not now
+            for pid in app.started_pids:
+                await asyncio.to_thread(srv.stop, pid, 5)
+    asyncio.run(main(True))
+    asyncio.run(main(False))
+
+
+def test_profile_need_counts_model_kv_and_caches(tmp_path):
+    from hermeticus import setup
+    m = tmp_path / "m.gguf"
+    write_gguf(m, layers=4)
+    os.truncate(m, 3 << 30)
+    p = srv.Profile("x", model=str(m), ctx=8192, args=["--cache-ram", "1024"])
+    need = setup.profile_need(p)
+    assert (3 << 30) + (1 << 30) + (1 << 30) < need < (3 << 30) + (3 << 30)
+    assert setup.profile_need(srv.Profile("o", backend="ollama", model="q")) == 0

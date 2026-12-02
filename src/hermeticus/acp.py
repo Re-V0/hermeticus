@@ -22,6 +22,8 @@ from typing import Any
 
 from . import __version__
 from . import server as srv
+from . import setup
+from .gguf import human
 from .agent import Agent
 from .config import Config
 from .llm import Timings
@@ -157,13 +159,18 @@ class Session:
         if not name or mode == "never":
             return (f"No model server answers at {a.cfg.url}. Start one (llama-server or Ollama), or run "
                     f"`hermeticus` in a terminal once: /setup makes a server profile.")
-        if mode != "always":
+        fits, need, have = await asyncio.to_thread(setup.profile_fits, srv.profiles()[name])
+        room = f" It needs about {human(need)}; {human(have)} is free." if need and have else ""
+        if mode == "always" or (mode == "auto" and fits is True):
+            pass                                             # seamless: it fits, just start it
+        else:
             res = await self.conn.request("session/request_permission", {
                 "sessionId": self.sid,
                 "options": [{"optionId": "start", "name": f"Start '{name}'", "kind": "allow_once"},
                             {"optionId": "no", "name": "Not now", "kind": "reject_once"}],
                 "toolCall": {"toolCallId": f"server_{uuid.uuid4().hex[:8]}", "kind": "execute",
-                             "title": f"No model server is running. Start profile '{name}'?", "status": "pending"}})
+                             "title": f"No model server is running. Start profile '{name}'?{room}",
+                             "status": "pending"}})
             outcome = (res or {}).get("outcome") or {}
             if outcome.get("optionId") != "start":
                 return f"No model server answers at {a.cfg.url}."
@@ -242,15 +249,17 @@ def title(name: str, args: dict) -> str:
 
 
 class Connection:
-    def __init__(self, reader: asyncio.StreamReader, writer):
-        self.reader, self.writer = reader, writer
+    """reader: an async function returning the next line (b'' at the end); write: bytes -> None."""
+
+    def __init__(self, reader, write):
+        self.reader, self.write = reader, write
         self.sessions: dict[str, Session] = {}
         self.pending: dict[int, asyncio.Future] = {}
         self.next_id = 0
         self.initialized = False
 
     def _write(self, msg: dict) -> None:
-        self.writer.write((json.dumps(msg, ensure_ascii=False) + "\n").encode())
+        self.write((json.dumps(msg, ensure_ascii=False) + "\n").encode())
 
     def notify(self, method: str, params: dict) -> None:
         self._write({"jsonrpc": "2.0", "method": method, "params": params})
@@ -271,7 +280,7 @@ class Connection:
         self._write(msg)
 
     async def serve(self) -> None:
-        while line := await self.reader.readline():
+        while line := await self.reader():
             try:
                 msg = json.loads(line)
             except ValueError:
@@ -350,26 +359,35 @@ class Connection:
             log(method, repr(e))
             if mid is not None:
                 self.reply(mid, error=(-32603, str(e)))
-        finally:
-            try:
-                await self.writer.drain()
-            except (ConnectionError, AttributeError):
-                pass
 
 
-async def _stdio() -> tuple[asyncio.StreamReader, Any]:
+def _stdio():
+    """Lines from stdin (read in a thread, so any kind of stdin works: pipe, file, terminal) and a
+    writer to stdout that flushes every message."""
+    import threading
     loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader(limit=64 << 20)
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
-    transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, sys.stdout)
-    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
-    return reader, writer
+    queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+    def pump() -> None:
+        for line in sys.stdin.buffer:
+            loop.call_soon_threadsafe(queue.put_nowait, line)
+        loop.call_soon_threadsafe(queue.put_nowait, b"")
+    threading.Thread(target=pump, daemon=True).start()
+    out = sys.stdout.buffer
+
+    def write(data: bytes) -> None:
+        try:
+            out.write(data)
+            out.flush()
+        except (BrokenPipeError, ValueError):            # the editor went away
+            pass
+    return queue.get, write
 
 
 def main() -> int:
     async def run() -> None:
-        reader, writer = await _stdio()
-        await Connection(reader, writer).serve()
+        reader, write = _stdio()
+        await Connection(reader, write).serve()
     try:
         asyncio.run(run())
     except KeyboardInterrupt:

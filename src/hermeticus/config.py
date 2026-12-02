@@ -103,7 +103,8 @@ class Config:
     theme: str = "native"            # desktop palette (KDE/GNOME); /theme lists hermeticus, tokyonight-moon, ...
     nerd_font: bool = field(default_factory=default_nerd_font)   # powerline glyphs (default: detected)
     sidebar: bool = True
-    server_autostart: str = "ask"    # no server answering at startup: ask | always | never (start the default profile)
+    server_autostart: str = "auto"   # no server answering: start the default profile. auto = without asking when it
+                                     # fits in the free memory (asks otherwise) | ask | always | never
     setup_offer: bool = True         # offer /setup when there is no model server and no profile yet
     kv_slots: bool = True            # servers started by Hermeticus get --slot-save-path: the prompt cache is
                                      # saved on exit and /cd, and restored by /resume, -c and /cd -

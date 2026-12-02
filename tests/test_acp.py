@@ -165,3 +165,13 @@ def test_no_server_is_said_in_the_chat(tmp_path, ws):
         assert any("No model server" in u["content"]["text"] for u in e.updates("agent_message_chunk"))
     finally:
         e.close()
+
+
+def test_works_with_files_instead_of_pipes(tmp_path):
+    """stdin/stdout as plain files (a redirect, some editors): asyncio pipe transports refuse those."""
+    inp, out = tmp_path / "in.jsonl", tmp_path / "out.jsonl"
+    inp.write_text(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}) + "\n")
+    env = {**os.environ, "PYTHONPATH": str(SRC), "XDG_CONFIG_HOME": str(tmp_path / "c")}
+    with inp.open() as i, out.open("w") as o:
+        subprocess.run([sys.executable, "-m", "hermeticus", "acp"], stdin=i, stdout=o, env=env, timeout=20, check=True)
+    assert json.loads(out.read_text().splitlines()[0])["result"]["protocolVersion"] == 1

@@ -38,7 +38,7 @@ from textual.widgets import Input, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from . import __version__, mascot, themes
-from . import bench, gguf, setup, usage
+from . import bench, gguf, setup, usage, zed
 from . import server as srv
 from .agent import Agent as _Agent
 from .agent import INIT_PROMPT, INTERNAL, Agent, save_approval, saved_approvals
@@ -73,6 +73,7 @@ COMMANDS: list[tuple[str, str]] = [
     ("context", "Where the context window goes (grid like Claude Code)"),
     ("usage", "Tokens, time, VRAM and energy: this session, today, this week"),
     ("setup", "Find llama-server and models on this computer and make a server profile"),
+    ("zed", "Open this project in Zed, with Hermeticus in its agent panel · /zed FILE[:LINE]"),
     ("ctx", "Context size: /ctx shows the VRAM cost · /ctx 48k restarts the server with it"),
     ("bench", "Speed per server config · /bench agent [--vs FLAGS] · /bench sweep [GRID]"),
     ("resume", "Resume a saved session (d deletes one)"),
@@ -1162,8 +1163,10 @@ class HermeticusApp(App):
         name = srv.default_profile()
         mode = self.cfg.server_autostart
         if name and mode != "never":
-            go = mode == "always" or await self.push_screen_wait(PickerScreen(
-                f"No model server is running. Start profile '{name}'?",
+            fits, need, have = await asyncio.to_thread(setup.profile_fits, srv.profiles()[name])
+            room = (f" It needs about {gguf.human(need)}; {gguf.human(have)} is free." if need and have else "")
+            go = mode == "always" or (mode == "auto" and fits is True) or await self.push_screen_wait(PickerScreen(
+                f"No model server is running. Start profile '{name}'?" + room,
                 [(f"Start {escape(name)}  [dim]{escape(srv.profiles()[name].url)}[/]", "y"),
                  ("Not now", "")])) == "y"
             if go:
@@ -2204,6 +2207,9 @@ class HermeticusApp(App):
                 await self.server_command(arg)
             case "setup":
                 self.setup_action()
+            case "zed":
+                for line in await asyncio.to_thread(zed.open_project, a.root, arg):
+                    await self.info(line)
             case "ctx":
                 await self.ctx_command(arg)
             case "usage":

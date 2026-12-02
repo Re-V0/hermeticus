@@ -79,7 +79,7 @@ Or simply run `hermeticus` inside your project directory.
 
 Hermeticus detects running local model servers. `/setup` can find local GGUF models and configure llama-server, including context size and memory requirements.
 
-Nothing is downloaded or started without your confirmation.
+When no server runs, Hermeticus starts your default profile by itself if the model fits in the free memory, and asks first (with the numbers) when it does not. `server_autostart` changes that: `ask`, `always` or `never`. Nothing is ever downloaded.
 
 ### CLI
 
@@ -114,7 +114,9 @@ Custom commands can be defined as Markdown files in `.hermeticus/commands/`.
 
 ### Zed
 
-Hermeticus can run in Zed's agent panel. Add it to Zed's `settings.json`:
+`/zed` (or `hermeticus zed [DIR]` from a shell) opens the project in Zed, with Hermeticus already added to Zed's agents: in the agent panel, `+` then Hermeticus. `/zed FILE:LINE` opens a file too. Zed's other settings and comments stay as they are; a copy of the file is kept next to it.
+
+The entry it adds to Zed's `settings.json`:
 
 ```json
 "agent_servers": {

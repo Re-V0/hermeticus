@@ -26,7 +26,7 @@ except Exception:  # noqa: BLE001 - running from a source tree without metadata
 def parse(argv: list[str] | None = None) -> tuple[Config, argparse.Namespace]:
     cfg = Config.load()
     ap = argparse.ArgumentParser(prog="hermeticus", description=__doc__,
-                                 epilog="in an editor (Zed, Agent Client Protocol): hermeticus acp · model servers: hermeticus serve [PROFILE] · "
+                                 epilog="in Zed: hermeticus zed [DIR] (opens it, Hermeticus in the agent panel) · ACP: hermeticus acp · model servers: hermeticus serve [PROFILE] · "
                                         "hermeticus server status|start|stop|restart|logs [PROFILE]")
     ap.add_argument("dir", nargs="?", help="workspace directory (default: current)")
     ap.add_argument("-u", "--url", help=f"llama-server URL (default {cfg.url})")
@@ -104,6 +104,12 @@ async def headless(cfg: Config, ns: argparse.Namespace) -> int:
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "zed":                 # open a project in Zed, Hermeticus registered
+        from . import zed
+        root = Path(sys.argv[2] if len(sys.argv) > 2 else ".").expanduser().resolve()
+        lines = zed.open_project(root, sys.argv[3] if len(sys.argv) > 3 else "")
+        print("\n".join(lines))
+        raise SystemExit(0 if lines and lines[-1].startswith("opened") else 1)
     if len(sys.argv) > 1 and sys.argv[1] == "acp":                 # inside an editor (Zed): stdio JSON-RPC
         from . import acp
         raise SystemExit(acp.main())
