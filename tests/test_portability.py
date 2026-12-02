@@ -190,8 +190,9 @@ def test_pid_for_port_on_freebsd(monkeypatch):
 
 def test_command_line_on_freebsd(monkeypatch):
     monkeypatch.setattr(srv.sys, "platform", "freebsd15")
-    monkeypatch.setattr(srv, "_tool_output", lambda *a: "llama-server\0-m\0my model.gguf\0" if a[0] == "sysctl" else "")
-    assert srv.cmdline(1) == ["llama-server", "-m", "my model.gguf"]
+    monkeypatch.setattr(srv, "_tool_output", lambda *a: " 4242 python3.12 /usr/local/bin/python3 mock.py 8080"
+                        if a[0] == "procstat" else "")
+    assert srv.cmdline(4242) == ["/usr/local/bin/python3", "mock.py", "8080"] and srv.cmdline(1) == []
 
 
 def test_listening_port_without_proc(monkeypatch, server):

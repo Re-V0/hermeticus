@@ -217,8 +217,10 @@ def unit_of(pid: int) -> str:
 
 
 def cmdline(pid: int) -> list[str]:
-    if sys.platform.startswith("freebsd"):   # its ps appends "(name)" to the arguments
-        return [a for a in _tool_output("sysctl", "-b", f"kern.proc.args.{pid}").split("\0") if a]
+    if sys.platform.startswith("freebsd"):   # its ps appends "(name)" to the arguments; procstat does not
+        line = _tool_output("procstat", "-h", "-c", str(pid))           # PID COMM ARGS...
+        parts = line.split(None, 2)
+        return parts[2].split() if len(parts) == 3 and parts[0] == str(pid) else []
     if not has_proc():                       # ps joins the arguments: paths with spaces come out split
         line = _tool_output("ps", "-ww", "-o", "command=", "-p", str(pid))
         try:
