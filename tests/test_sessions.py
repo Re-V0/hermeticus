@@ -211,3 +211,11 @@ def test_second_ctrl_c_quits_at_once_and_nothing_new_is_not_saved(ws, server):
             app.action_ctrl_c()
             assert await until(pilot, lambda: app._exit, 2)
     asyncio.run(main())
+
+
+def test_titles_of_old_compacted_sessions_drop_markdown_and_labels():
+    from hermeticus.agent import saved_title
+    msg = "Summary of the session so far:\n# Session Summary — Kybalion\n\n**Goal**: Finish Kybalion, a POSIX shell\n"
+    assert saved_title({"title": "Summary of the session so far:",
+                        "messages": [{"role": "user", "content": msg}]}) == "Finish Kybalion, a POSIX shell"
+    assert saved_title({"title": "Fix the parser", "messages": []}) == "Fix the parser"

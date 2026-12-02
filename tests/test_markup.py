@@ -93,9 +93,9 @@ def test_malformed_tool_arguments_never_end_the_turn(ws, server):
             return ""
     good = {"path": "a.txt", "offset": 1, "limit": 1, "pattern": "x", "glob": "*", "old": "zz", "new": "y", "all": False,
             "content": "x", "append": False, "cmd": "true", "timeout": 2, "items": "[ ] a", "question": "q",
-            "options": ["a"]}
+            "options": ["a"], "edits": [{"old": "zz", "new": "y"}]}
     tools = {"read": ["path", "offset", "limit"], "ls": ["path"], "grep": ["pattern", "path", "glob"],
-             "edit": ["path", "old", "new", "all"], "write": ["path", "content", "append"], "bash": ["cmd", "timeout"],
+             "edit": ["path", "old", "new", "all", "edits"], "write": ["path", "content", "append"], "bash": ["cmd", "timeout"],
              "todo": ["items"], "ask": ["question", "options"]}
 
     async def main():

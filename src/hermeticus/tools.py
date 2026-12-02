@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from . import lsp
 from .sandbox import Sandbox, SandboxError
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "build", "dist", ".cache"}
@@ -53,6 +54,7 @@ ARG_ALIASES = {
     "old_string": "old", "old_text": "old", "search": "old", "new_string": "new", "new_text": "new",
     "replace": "new", "text": "content", "data": "content", "replace_all": "all", "start": "offset",
     "lines": "limit", "choices": "options", "tasks": "items", "todos": "items",
+    "changes": "edits", "replacements": "edits", "patches": "edits",
 }
 TOOL_ALIASES = {"read_file": "read", "cat": "read", "view": "read", "list": "ls", "list_dir": "ls",
                 "glob": "ls", "search": "grep", "write_file": "write", "create": "write",
@@ -77,8 +79,11 @@ SCHEMAS = [
     _fn("ls", "List a directory, or a glob like src/**/*.py.", {"path": S}, []),
     _fn("grep", "Regex search in files. Returns file:line:text.", {"pattern": S, "path": S, "glob": S},
         ["pattern"]),
-    _fn("edit", "Replace exact text in a file (old must be unique).",
-        {"path": S, "old": S, "new": S, "all": {"type": "boolean"}}, ["path", "old", "new"]),
+    _fn("edit", "Replace exact text in a file (old must be unique). Several changes to one file: "
+        "edits=[{old,new}] in one call.",
+        {"path": S, "old": S, "new": S, "all": {"type": "boolean"},
+         "edits": {"type": "array", "items": {"type": "object", "properties": {"old": S, "new": S}}}},
+        ["path"]),
     _fn("write", "Create or overwrite a file. append=true adds to its end: write long files in parts.",
         {"path": S, "content": S, "append": {"type": "boolean"}}, ["path", "content"]),
     _fn("bash", "Run a shell command in the workspace.", {"cmd": S, "timeout": I}, ["cmd"]),
@@ -137,6 +142,13 @@ def normalize(name: str, args: dict) -> tuple[str, dict]:
             v = [o.strip() for o in v.split(",") if o.strip()]
         elif k == "options":
             v = [str(o) for o in v] if isinstance(v, (list, tuple)) else []
+        if k == "edits" and isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except json.JSONDecodeError:
+                pass
+        if k == "edits" and isinstance(v, list):
+            v = [{ARG_ALIASES.get(a, a): b for a, b in e.items()} if isinstance(e, dict) else e for e in v]
         out[k] = v
     return name, out
 
@@ -155,9 +167,12 @@ class Tools:
         self.todos: list[tuple[str, str]] = []          # (status: todo|doing|done, text)
         self.changes: dict[str, list[int]] = {}         # rel path -> [added, removed] this session
         self.last_diff: list[str] = []                  # unified diff of the last write/edit (for the UI)
+        self.last_change: tuple[Path, str | None, str] | None = None   # (file, before, after)
         self.checkpoints: list[dict[Path, str | None]] = []   # per user turn: file -> content before
         self.on_output: Callable[[str], None] | None = None   # live bash output (set by the UI)
         self.diagnostics = True                                # check files after write/edit
+        self.lsp = True                                        # ... with a language server where installed
+        self.lsp_pool = lsp.Pool()
 
     # ---- checkpoints (/undo) ----
     def begin_checkpoint(self) -> None:
@@ -178,6 +193,7 @@ class Tools:
         return [self.rel(p) for p in frame]
 
     def _record(self, p: Path, before: str | None, after: str) -> tuple[int, int]:
+        self.last_change = (p, before, after)          # for editors that show the change (ACP)
         if self.checkpoints and p not in self.checkpoints[-1]:
             self.checkpoints[-1][p] = before
         before = before or ""
@@ -310,23 +326,33 @@ class Tools:
             return f"appended {content.count(chr(10)) + 1} lines to {self.rel(p)} (now {lines} lines)"
         return f"{'overwrote' if existed else 'created'} {self.rel(p)} ({content.count(chr(10)) + 1} lines)"
 
-    async def t_edit(self, path: str, old: str, new: str, all: bool = False) -> str:
+    async def t_edit(self, path: str, old: str | None = None, new: str | None = None, all: bool = False,
+                     edits: list | None = None) -> str:
+        """One replacement (old/new), or several (edits) applied in order. All or nothing: when one of
+        them does not match, the file is left as it was."""
+        changes = edit_list(old, new, all, edits)
         p = self.sb.writable(path)
-        text = p.read_text()
-        n = text.count(old)
-        if n == 0:
-            # Small models often get indentation/whitespace wrong: point at the closest line.
-            first = old.strip().splitlines()[0] if old.strip() else ""
-            near = difflib.get_close_matches(first, [l.strip() for l in text.splitlines()], 1, 0.6)
-            hint = f" Closest line: {near[0]!r}. Read the file and copy text exactly." if near else \
-                " Read the file and copy the text exactly."
-            raise ValueError("old text not found." + hint)
-        if n > 1 and not all:
-            raise ValueError(f"old text occurs {n} times; include more surrounding lines or set all=true")
-        after = text.replace(old, new) if all else text.replace(old, new, 1)
+        text = after = p.read_text()
+        count = 0
+        for i, (o, n_, every) in enumerate(changes, 1):
+            where = f"edit {i} of {len(changes)}: " if len(changes) > 1 else ""
+            n = after.count(o)
+            if n == 0:
+                # Small models often get indentation/whitespace wrong: point at the closest line.
+                first = o.strip().splitlines()[0] if o.strip() else ""
+                near = difflib.get_close_matches(first, [l.strip() for l in after.splitlines()], 1, 0.6)
+                hint = f" Closest line: {near[0]!r}. Read the file and copy text exactly." if near else \
+                    " Read the file and copy the text exactly."
+                undone = " Nothing was changed." if len(changes) > 1 else ""
+                raise ValueError(f"{where}old text not found.{hint}{undone}")
+            if n > 1 and not every:
+                raise ValueError(f"{where}old text occurs {n} times; include more surrounding lines or set "
+                                 f"all=true" + (". Nothing was changed." if len(changes) > 1 else ""))
+            after = after.replace(o, n_) if every else after.replace(o, n_, 1)
+            count += n if every else 1
         p.write_text(after)
         self._record(p, text, after)
-        return f"edited {self.rel(p)} ({n if all else 1} replacement{'s' if all and n > 1 else ''})"
+        return f"edited {self.rel(p)} ({count} replacement{'s' * (count != 1)})"
 
     async def t_todo(self, items: str | list) -> str:
         lines = items if isinstance(items, list) else str(items).splitlines()
@@ -350,6 +376,14 @@ class Tools:
         """'[check: tool] no problems' or '[check: tool]' plus the first problems ('' if no checker)."""
         if not self.diagnostics:
             return ""
+        if self.lsp:
+            res = await self.lsp_pool.diagnose(self.sb, p)
+            if res:
+                name, lines = res
+                if not lines:
+                    return f"[check: {name}] no problems"
+                more = f"\n[+{len(lines) - 12} more]" if len(lines) > 12 else ""
+                return f"[check: {name}]\n" + "\n".join(l[:300] for l in lines[:12]) + more
         found = checker_for(p) if not self.sb.problem() else None
         if found:
             tool, template = found
@@ -369,7 +403,9 @@ class Tools:
         tool, problem = res
         return f"[check: {tool}] " + (problem if problem else "no problems")
 
-    async def t_bash(self, cmd: str, timeout: int | None = None) -> str:
+    async def t_bash(self, cmd: str, timeout: int | None = None, guard: bool = True) -> str:
+        """Run a command in the sandbox. guard: a nested .git the command created is removed again
+        (the user's own !commands pass guard=False)."""
         argv = self.sb.command(cmd)
         limit = timeout or self.bash_timeout
         proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
@@ -402,8 +438,43 @@ class Tools:
             await proc.wait()
             raise
         text = "".join(chunks).rstrip()
-        return f"{text}\n[exit {proc.returncode}]" if text else f"[exit {proc.returncode}, no output]"
+        out = f"{text}\n[exit {proc.returncode}]" if text else f"[exit {proc.returncode}, no output]"
+        if not self.sb.git_write:
+            new = await asyncio.to_thread(self.sb.new_git_dirs)
+            if guard and new:
+                for g in new:
+                    await asyncio.to_thread(_remove, g)
+                self.sb.nested = None                # look again next time
+                names = ", ".join(self.rel(g) for g in new)
+                out += (f"\n[removed {names}: a git repository inside the project could run code outside "
+                        f"the sandbox when the user runs git there. Ask the user to enable git_write if a "
+                        f"nested repository is really needed.]")
+        return out
 
+
+
+def edit_list(old: str | None, new: str | None, all: bool = False,
+              edits: list | None = None) -> list[tuple[str, str, bool]]:
+    """The replacements of an edit call as (old, new, all), checked."""
+    out: list[tuple[str, str, bool]] = []
+    if old is not None or new is not None:
+        out.append((old or "", new or "", bool(all)))
+    for e in edits or []:
+        if not isinstance(e, dict):
+            raise ValueError("edits must be a list of {old, new} objects")
+        out.append((str(e.get("old") or ""), str(e.get("new") or ""), bool(e.get("all", False))))
+    if not out:
+        raise ValueError("give old and new, or edits=[{old, new}, ...]")
+    if any(not o for o, _, _ in out):
+        raise ValueError("old text is empty: copy the exact text to replace")
+    return out
+
+
+def _remove(p: Path) -> None:
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p, ignore_errors=True)
+    else:
+        p.unlink(missing_ok=True)
 
 # Syntax / lint checks run on a file right after write or edit, inside the same sandbox as bash (no
 # network, nothing outside the workspace). The first available checker for the suffix wins; Python,

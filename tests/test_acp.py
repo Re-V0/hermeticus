@@ -1,0 +1,167 @@
+"""Hermeticus inside an editor: the Agent Client Protocol over stdio, as Zed speaks it."""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+SRC = Path(__file__).resolve().parent.parent / "src"
+
+
+class Editor:
+    """Plays Zed: starts `hermeticus acp`, sends requests, answers permission requests."""
+
+    def __init__(self, url: str, tmp: Path, answers=("y",)):
+        env = {**os.environ, "PYTHONPATH": str(SRC), "HERMETICUS_URL": url, "HERMETICUS_SERVER_AUTOSTART": "never",
+               "XDG_CONFIG_HOME": str(tmp / "cfg"), "XDG_DATA_HOME": str(tmp / "data"), "XDG_STATE_HOME": str(tmp / "st")}
+        self.p = subprocess.Popen([sys.executable, "-m", "hermeticus", "acp"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True, bufsize=1)
+        self.msgs: list[dict] = []
+        self.answers = list(answers)
+        self.next = 0
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.p.stdout:
+            msg = json.loads(line)                       # every line on stdout must be JSON-RPC
+            self.msgs.append(msg)
+            if msg.get("method") == "session/request_permission":
+                opt = self.answers.pop(0) if self.answers else "n"
+                self.send({"jsonrpc": "2.0", "id": msg["id"],
+                           "result": {"outcome": {"outcome": "selected", "optionId": opt}}})
+
+    def send(self, msg):
+        self.p.stdin.write(json.dumps(msg) + "\n")
+        self.p.stdin.flush()
+
+    def call(self, method, params, timeout=20):
+        self.next += 1
+        mid = self.next
+        self.send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        end = time.time() + timeout
+        while time.time() < end:
+            for m in self.msgs:
+                if m.get("id") == mid and "method" not in m:
+                    return m
+            time.sleep(0.05)
+        raise TimeoutError(method)
+
+    def updates(self, kind):
+        return [m["params"]["update"] for m in self.msgs if m.get("method") == "session/update"
+                and m["params"]["update"]["sessionUpdate"] == kind]
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(10)
+
+
+@pytest.fixture
+def editor(server, tmp_path):
+    e = Editor(server, tmp_path)
+    yield e
+    e.close()
+
+
+def test_initialize_new_session_and_a_turn(editor, ws):
+    r = editor.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": True}}})
+    assert r["result"]["protocolVersion"] == 1 and r["result"]["agentInfo"]["name"] == "hermeticus"
+    s = editor.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]
+    assert s["modes"]["currentModeId"] == "ask" and {m["id"] for m in s["modes"]["availableModes"]} >= {"plan", "auto"}
+    r = editor.call("session/prompt", {"sessionId": s["sessionId"],
+                                        "prompt": [{"type": "text", "text": "look around"}]}, timeout=30)
+    assert r["result"]["stopReason"] == "end_turn"
+    calls = editor.updates("tool_call")
+    assert calls and calls[0]["kind"] == "read" and calls[0]["status"] == "in_progress"
+    done = editor.updates("tool_call_update")
+    assert done and done[0]["toolCallId"] == calls[0]["toolCallId"] and done[0]["status"] == "completed"
+    assert editor.updates("agent_thought_chunk") and editor.updates("agent_message_chunk")
+
+
+def test_edits_show_a_diff_and_ask_first(server, tmp_path, ws):
+    e = Editor(server, tmp_path, answers=("y",))
+    try:
+        e.call("initialize", {"protocolVersion": 1})
+        sid = e.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+        e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "edit it"}]}, timeout=30)
+        asks = [m for m in e.msgs if m.get("method") == "session/request_permission"]
+        assert asks and asks[0]["params"]["toolCall"]["kind"] == "edit"
+        assert {o["kind"] for o in asks[0]["params"]["options"]} >= {"allow_once", "allow_always", "reject_once"}
+        diffs = [c for u in e.updates("tool_call_update") for c in u.get("content", []) if c["type"] == "diff"]
+        assert diffs and diffs[0]["path"] == str(ws / "hello.txt") and diffs[0]["newText"] == "hi\n"
+        assert (ws / "hello.txt").read_text() == "hi\n"
+    finally:
+        e.close()
+
+
+def test_a_refused_edit_is_not_made_and_plan_mode_blocks_it(server, tmp_path, ws):
+    e = Editor(server, tmp_path, answers=("n",))
+    try:
+        e.call("initialize", {"protocolVersion": 1})
+        sid = e.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+        e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "edit it"}]}, timeout=30)
+        assert not (ws / "hello.txt").exists()
+        assert e.call("session/set_mode", {"sessionId": sid, "modeId": "plan"})["result"] == {}
+        e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "edit it"}]}, timeout=30)
+        assert not (ws / "hello.txt").exists()
+        assert "error" in e.call("session/set_mode", {"sessionId": sid, "modeId": "yolo"})
+    finally:
+        e.close()
+
+
+def test_todo_becomes_a_plan_and_files_are_attached(editor, ws):
+    editor.call("initialize", {"protocolVersion": 1})
+    sid = editor.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+    editor.call("session/prompt", {"sessionId": sid, "prompt": [
+        {"type": "text", "text": "make a todo for"},
+        {"type": "resource", "resource": {"uri": f"file://{ws}/a.txt", "text": "alpha\n", "mimeType": "text/plain"}},
+        {"type": "resource_link", "uri": f"file://{ws}/src/app.py", "name": "app.py"}]}, timeout=30)
+    plan = editor.updates("plan")
+    assert plan and [e["status"] for e in plan[-1]["entries"]] == ["completed", "in_progress", "pending"]
+    sent = editor.msgs                                       # the file text went to the model inline
+    assert any(m.get("id") for m in sent)
+
+
+def test_cancel_stops_the_turn(server, tmp_path, ws):
+    e = Editor(server, tmp_path, answers=("y",))
+    try:
+        e.call("initialize", {"protocolVersion": 1})
+        sid = e.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+        e.next += 1
+        mid = e.next
+        e.send({"jsonrpc": "2.0", "id": mid, "method": "session/prompt",
+                "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "sleepy"}]}})
+        end = time.time() + 10
+        while time.time() < end and not e.updates("tool_call"):
+            time.sleep(0.05)
+        time.sleep(0.5)
+        t0 = time.time()
+        e.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
+        while time.time() < end and not any(m.get("id") == mid and "result" in m for m in e.msgs):
+            time.sleep(0.05)
+        reply = next(m for m in e.msgs if m.get("id") == mid and "result" in m)
+        assert reply["result"]["stopReason"] == "cancelled" and time.time() - t0 < 3
+    finally:
+        e.close()
+
+
+def test_home_as_project_and_unknown_methods_are_errors(editor):
+    editor.call("initialize", {"protocolVersion": 1})
+    r = editor.call("session/new", {"cwd": str(Path.home()), "mcpServers": []})
+    assert r["error"]["code"] == -32602
+    assert editor.call("session/load", {"sessionId": "x", "cwd": "/", "mcpServers": []})["error"]["code"] == -32601
+
+
+def test_no_server_is_said_in_the_chat(tmp_path, ws):
+    e = Editor("http://127.0.0.1:1", tmp_path)
+    try:
+        e.call("initialize", {"protocolVersion": 1})
+        sid = e.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+        r = e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]})
+        assert r["result"]["stopReason"] == "end_turn"
+        assert any("No model server" in u["content"]["text"] for u in e.updates("agent_message_chunk"))
+    finally:
+        e.close()

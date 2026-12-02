@@ -41,7 +41,7 @@ from . import __version__, mascot, themes
 from . import bench, gguf, setup, usage
 from . import server as srv
 from .agent import Agent as _Agent
-from .agent import INIT_PROMPT, Agent
+from .agent import INIT_PROMPT, INTERNAL, Agent, save_approval, saved_approvals
 from .config import CONFIG_PATH, Config
 from .llm import ServerError, Timings, images_of, text_of
 from .logo import LOGO
@@ -431,7 +431,7 @@ class Box(ModalScreen[str]):
 
 class PermissionScreen(Box):
     BINDINGS = [Binding("1", "choose(0)", show=False), Binding("2", "choose(1)", show=False),
-                Binding("3", "choose(2)", show=False)]
+                Binding("3", "choose(2)", show=False), Binding("4", "choose(3)", show=False)]
 
     def __init__(self, name: str, args: dict, sandbox: str):
         super().__init__()
@@ -440,8 +440,10 @@ class PermissionScreen(Box):
     def compose(self) -> ComposeResult:
         a = self.args
         if self.tool == "edit":
-            d = list(difflib.unified_diff(str(a.get("old", "")).splitlines(), str(a.get("new", "")).splitlines(),
-                                          lineterm="", n=0))[2:]
+            pairs = [(a.get("old"), a.get("new"))] if "old" in a or "new" in a else []
+            pairs += [(e.get("old"), e.get("new")) for e in a.get("edits") or [] if isinstance(e, dict)]
+            d = [l for o, n in pairs for l in list(difflib.unified_diff(
+                str(o or "").splitlines(), str(n or "").splitlines(), lineterm="", n=0))[2:]]
             body = f"[b]{escape(str(a.get('path')))}[/]\n" + diff_markup([l for l in d if not l.startswith("@@")], 20)
             title, what = "Edit file", "file edits"
         elif self.tool == "write":
@@ -460,7 +462,8 @@ class PermissionScreen(Box):
             yield Static(body, id="perm-body")
             yield Static("Do you want to proceed?", classes="q")
             yield OptionList(Option("1. Yes"), Option(f"2. Yes, and don't ask again for {what} this session"),
-                             Option("3. No, and tell Hermeticus what to do differently [dim](esc)[/]"),
+                             Option(f"3. Yes, and always allow {what} in this project"),
+                             Option("4. No, and tell Hermeticus what to do differently [dim](esc)[/]"),
                              id="perm-opts")
             yield Input(placeholder="What should it do instead? (enter sends, empty = just deny)", id="perm-fb")
 
@@ -477,6 +480,8 @@ class PermissionScreen(Box):
             self.dismiss("y")
         elif i == 1:
             self.dismiss("a")
+        elif i == 2:
+            self.dismiss("p")
         else:
             fb = self.query_one("#perm-fb", Input)
             fb.display = True
@@ -779,6 +784,7 @@ class HermeticusApp(App):
         self.gpu_list: list[srv.Gpu] = []
         self.tried = False                                # the first connection attempt is over
         self.started_pids: list[int] = []            # servers this TUI launched
+        self._kv_pending = False                     # the conversation's cache was parked on disk: load it back
         self._kv_checked = False                     # startup: tried to restore the resumed session's cache
         self.pending_images: list[str] = []          # /image: data: URIs for the next message
         self._hooks_checked = False
@@ -901,6 +907,7 @@ class HermeticusApp(App):
             self._kv_checked = True
             if kv := await self._kv_restore():
                 await self.info(kv)
+        await self._unpark()
         await self._drain_queue()
 
     def _kv_dirty(self) -> bool:
@@ -928,6 +935,25 @@ class HermeticusApp(App):
         srv.kv_remember(a.session_file.name, name, self.cfg.url, a.server.model)
         await asyncio.to_thread(srv.prune_kv, max(1, self.cfg.kv_keep))
         return name
+
+    async def _park(self) -> None:
+        """Before the connected server stops or another job takes its slot: keep this conversation's
+        prompt cache on disk, so the next message does not re-read the whole conversation."""
+        try:
+            if await self._kv_save():
+                self._kv_pending = True
+        except Exception:  # noqa: BLE001 - a lost cache costs time, never the work
+            pass
+
+    async def _unpark(self) -> None:
+        if not (self._kv_pending and self.online):
+            return
+        self._kv_pending = False
+        try:
+            if kv := await self._kv_restore():
+                await self.info(kv)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _kv_restore(self) -> str:
         """Load the saved prompt cache of the current conversation, if this server and model made it."""
@@ -1944,6 +1970,42 @@ class HermeticusApp(App):
         await self.info(f"not sent: {why}. Your message is back in the input.")
         return False
 
+    def _menu(self, cmd: str) -> tuple[str, list[tuple[str, str]], int] | None:
+        """(title, items, highlighted) for a command that takes a choice; None when it has no menu.
+        The value of the first item may be " " (run the command without an argument)."""
+        c, a = self.cfg, self.agent
+        if cmd == "approve":
+            opts = [("ask", "ask before edits and commands"), ("edits", "accept file edits, ask before commands"),
+                    ("auto", "run everything without asking (still in the sandbox)")]
+            items = [(f"{v:<6} [dim]{d}[/]{'  [$success]● now[/]' if c.approve == v else ''}", v) for v, d in opts]
+            saved = saved_approvals(a.root)
+            if saved:
+                items.append((f"forget  [dim]{len(saved)} \"always in this project\" answer"
+                              f"{'s' * (len(saved) != 1)}: {escape(', '.join(sorted(saved))[:60])}[/]", "forget"))
+            return "Approvals", items, next((i for i, (_, v) in enumerate(opts) if v == c.approve), 0)
+        if cmd == "sandbox":
+            opts = [("strict", "no network"), ("net", "network on (the project can be sent anywhere)")]
+            return ("Sandbox (the agent stays in this directory either way)",
+                    [(f"{v:<7} [dim]{d}[/]{'  [$success]● now[/]' if c.sandbox == v else ''}", v) for v, d in opts],
+                    0 if c.sandbox == "strict" else 1)
+        if cmd == "server":
+            names = list(srv.profiles())
+            items = [("servers here  [dim]what runs, with which flags[/]", " "),
+                     ("start  [dim]a profile[/]", "profile"), ("restart", "restart"), ("stop", "stop"),
+                     ("logs", "logs"), ("save  [dim]the running server as a profile[/]", "save")]
+            if names:
+                items += [("enable  [dim]run the profile as a systemd service at login[/]", "enable"),
+                          ("disable", "disable")]
+            return "Model servers", items, 0
+        if cmd == "ctx":
+            items = [("show the cost  [dim]memory per context size[/]", " ")]
+            items += [(f"{kib(n)}  [dim]restart the server with it[/]", kib(n)) for n in (8192, 16384, 32768, 65536, 131072)]
+            return f"Context size (now {kib(a.server.n_ctx)})" if a.server.n_ctx else "Context size", items, 0
+        if cmd == "bench":
+            return "Benchmarks", [("results so far", " "), ("agent  [dim]a 3-turn task on a sample project[/]", "agent"),
+                                  ("sweep  [dim]llama-bench over batch sizes and flags[/]", "sweep")], 0
+        return None
+
     async def image_command(self, arg: str) -> None:
         """/image: attach the clipboard's image to the next message · /image PATH · /image clear."""
         arg = arg.strip()
@@ -2032,7 +2094,7 @@ class HermeticusApp(App):
     async def user_shell(self, cmd: str) -> None:
         box = Vertical(Static(f"[$error]![/] [b]{escape(cmd)}[/]"), classes="tool")
         await self._mount(box)
-        res = await self.agent.tools.t_bash(cmd)
+        res = await self.agent.tools.t_bash(cmd, guard=False)
         await box.mount(elbow(escape(res)))
         self._follow()
 
@@ -2041,6 +2103,13 @@ class HermeticusApp(App):
         if not keep_welcome:
             await self.query_one("#log", VerticalScroll).remove_children()
         for m in self.agent.messages[1:]:
+            if m["role"] == "user" and text_of(m["content"]).startswith(INTERNAL):
+                text = text_of(m["content"])
+                if text.startswith("Summary of the"):     # what compaction left of the earlier conversation
+                    body = text.split("\n", 1)[1] if "\n" in text else text
+                    await self._mount(Static(f"[dim]⤷ summary of the earlier conversation\n{escape(body[:1500])}[/]",
+                                             classes="info"))
+                continue                                  # Hermeticus's own nudges are not the user's words
             if m["role"] == "user":
                 n = len(images_of(m["content"]))
                 shown = text_of(m["content"]).split("\n\n<file")[0][:2000]
@@ -2054,13 +2123,18 @@ class HermeticusApp(App):
                     n, a = normalize(tc["function"]["name"], parse_args(tc["function"]["arguments"]))
                     await self._mount(Static(tool_head(n, a, "$foreground-muted"), classes="tool"))
 
-    async def command(self, text: str) -> None:
+    async def command(self, text: str, menu: bool = True) -> None:
         cmd, _, arg = text[1:].partition(" ")
         cmd = ALIASES.get(cmd, cmd)
         arg = arg.strip()
         a = self.agent
         if cmd in ("compact", "clear", "init", "resume", "cd", "setup") and self.busy:
             await self.info("busy: press esc first")
+            return
+        if menu and not arg and (choices := self._menu(cmd)):   # a command with choices, typed alone: pick one
+            title, items, current = choices
+            self.push_screen(PickerScreen(title, items, current=current),
+                             lambda v: bool(v) and self.run_worker(self.command(f"/{cmd} {v.strip()}", menu=False)))
             return
         match cmd:
             case "help":
@@ -2071,7 +2145,12 @@ class HermeticusApp(App):
                 if arg in ("ask", "edits", "auto"):
                     self.cfg.mode = "build"
                     self.set_mode({"ask": "build"}.get(arg, arg))
-                    a.allowed.clear()
+                    a.allowed = saved_approvals(a.root)
+                elif arg == "forget":
+                    save_approval(a.root, None)
+                    a.allowed = set()
+                    await self.info("forgot every \"always\" answer for this project")
+                    return
                 await self.info(f"approve: {self.cfg.approve}")
             case "sandbox":
                 if arg in SANDBOX_MODES:
@@ -2507,6 +2586,7 @@ class HermeticusApp(App):
                         ", and restored afterwards."))
         if not await self._confirm(what, "Run it"):
             return
+        await self._park()
         self.verb = "Benchmarking"
         results: list[dict] = []
         r = await self._guarded(self._agent_run("as is"))
@@ -2531,6 +2611,8 @@ class HermeticusApp(App):
                 if pid := self._stop_target(alt):
                     await asyncio.to_thread(srv.stop, pid)
                 await self._bring_back(p, unit)
+        if not vs:
+            await self._unpark()
         if results:
             lines = ["[b]Agent benchmark[/] [dim](3 turns: read, edit, run tests)[/]"]
             for r in results:
@@ -2578,6 +2660,7 @@ class HermeticusApp(App):
                 f"benchmark.", "Run it"):
             return
         if pid:
+            await self._park()
             await asyncio.to_thread(srv.stop, pid)
             self.online = False
         box = Static(f"[b]llama-bench[/] [dim]{escape(clip(bench.command(argv), 300))}[/]", classes="note")
@@ -2819,10 +2902,13 @@ class HermeticusApp(App):
         stops = (f" Stops pid {pid}" + (f" (systemd unit {unit}; it stays off, the new server is run by "
                                         f"Hermeticus)" if unit else "") + "." if pid else "")
         swa_txt = " with --swa-full" if "--swa-full" in f else ""
-        if not await self._confirm(f"Restart '{name}' with context {kib(n)}{swa_txt}? The prompt cache is lost."
+        keep = ("The prompt cache is saved first and loaded back if it fits." if self._kv_dirty() else
+                "The prompt cache is lost.")
+        if not await self._confirm(f"Restart '{name}' with context {kib(n)}{swa_txt}? {keep}"
                                    + (f" Estimated KV cache: {est}." if est else "") + stops, "Restart"):
             return
         if pid:
+            await self._park()
             await asyncio.to_thread(srv.stop, pid)
             self.online = False
         if not once:
@@ -2837,6 +2923,7 @@ class HermeticusApp(App):
             await self.agent.use_server(newp.url)
         si = await self.agent.connect()
         self.online = answered(si)
+        await self._unpark()
         measured = srv.kv_from_log(name)
         msg = f"context is now {kib(si.n_ctx)}"
         if si.n_ctx and si.n_ctx < n:
@@ -2971,6 +3058,8 @@ class HermeticusApp(App):
                 if not srv.owner_profile(pid) and not await self._confirm(
                         f"Stop llama-server pid {pid}? It was not started by Hermeticus.{how}", "Stop it"):
                     return
+                if live and live.pid == pid:
+                    await self._park()
                 ok = await asyncio.to_thread(srv.stop, pid)
                 self.online = self.online and not (live and live.pid == pid)
                 await self.info(f"stopped pid {pid}" if ok else f"pid {pid} did not stop")
@@ -3009,6 +3098,7 @@ class HermeticusApp(App):
         # connect here (not in a background worker): queued prompts must go to the new client
         si = await self.agent.connect()
         self.online = answered(si)
+        await self._unpark()
         self.servers = await srv.scan(self.cfg.url, headers=self.cfg.auth(self.cfg.url))
         self._refresh_view()
         await self._drain_queue()

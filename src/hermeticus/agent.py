@@ -75,9 +75,43 @@ def saved_title(data: dict) -> str:
     for m in data.get("messages") or []:
         text = text_of(m.get("content")) if m.get("role") == "user" else ""
         if text.startswith("Summary of the"):
-            lines = [l.strip(" -*#") for l in text.splitlines()[1:] if l.strip(" -*#")]
-            return (lines[0][:60] if lines else title)
+            for line in text.splitlines()[1:]:
+                line = re.sub(r"[*_`#>]+", "", line).strip(" -:")
+                if not line or re.match(r"(session )?summary\b", line, re.I):
+                    continue
+                return re.sub(r"^(the )?(user'?s )?(main )?(goal|task|objective|aim)\s*[:—-]\s*", "", line,
+                              flags=re.I)[:60] or title
+            return title
     return title
+
+
+def _approvals_file() -> Path:
+    return DATA_DIR / "approvals.json"
+
+
+def saved_approvals(root: Path) -> set[str]:
+    """What the user answered "always in this project" for this directory (bash:cargo, edit, ...)."""
+    try:
+        return set(json.loads(_approvals_file().read_text()).get(str(root), []))
+    except (OSError, ValueError, AttributeError):
+        return set()
+
+
+def save_approval(root: Path, key: str | None) -> None:
+    """Remember an approval for this project; key None forgets all of them."""
+    try:
+        data = json.loads(_approvals_file().read_text())
+    except (OSError, ValueError):
+        data = {}
+    keys = set(data.get(str(root), [])) if key else set()
+    if key:
+        keys.add(key)
+    if keys:
+        data[str(root)] = sorted(keys)
+    else:
+        data.pop(str(root), None)
+    _approvals_file().parent.mkdir(parents=True, exist_ok=True)
+    _approvals_file().write_text(json.dumps(data, indent=1))
 
 
 def is_overflow(e: Exception) -> bool:
@@ -189,10 +223,11 @@ class Agent:
         self.turn_starts: list[int] = []     # message index of each user turn (for /undo)
         self.tools = Tools(self.sandbox, cfg.tool_output_chars, cfg.bash_timeout)
         self.tools.diagnostics = cfg.diagnostics
+        self.tools.lsp = cfg.lsp
         self.hooks = Hooks(self.tools, self.root, cfg.hooks)
         self.server = ServerInfo()
         self.stats = Stats()
-        self.allowed: set[str] = set()
+        self.allowed: set[str] = saved_approvals(self.root)   # "always" answers: this session + this project
         self.base_tokens = 0       # system prompt + tool schemas
         self.messages: list[dict[str, Any]] = []
         self.session_file: Path = DATA_DIR / "sessions" / "unused.json"
@@ -329,7 +364,7 @@ class Agent:
             self._restore(snap)
             return True
         self.tools.changes = {}
-        self.allowed = set()
+        self.allowed = saved_approvals(self.root)
         self.pending_note = ""
         self.reset()
         return False
@@ -374,12 +409,12 @@ class Agent:
                 continue
             seen.add(f.name)
             e = index.get(f.name)
-            if not e or e.get("v") != 2 or e.get("mtime") != st.st_mtime_ns or e.get("size") != st.st_size:
+            if not e or e.get("v") != 3 or e.get("mtime") != st.st_mtime_ns or e.get("size") != st.st_size:
                 try:
                     d = json.loads(f.read_text())
                 except (OSError, ValueError):
                     continue
-                e = {"v": 2, "mtime": st.st_mtime_ns, "size": st.st_size, "title": saved_title(d) or "?",
+                e = {"v": 3, "mtime": st.st_mtime_ns, "size": st.st_size, "title": saved_title(d) or "?",
                      "n": len(d.get("messages", [])), "workdir": d.get("workdir", "")}
                 index[f.name], changed = e, True
             if workdir and e["workdir"] != str(workdir):
@@ -468,8 +503,10 @@ class Agent:
             t0 = time.monotonic()
             ans = await self.ui.confirm(name, args)
             self.stats.wait_s += time.monotonic() - t0
-            if ans == "a":
+            if ans in ("a", "p"):
                 self.allowed.add(approval_key(name, args))
+                if ans == "p":
+                    save_approval(self.root, approval_key(name, args))
             elif ans != "y":
                 feedback = ans[2:].strip() if ans.startswith("n:") else ""
                 if feedback:
@@ -712,5 +749,6 @@ class Agent:
         return summary
 
     async def close(self) -> None:
+        await self.tools.lsp_pool.close()
         await self.client.close()
 

@@ -185,3 +185,40 @@ def test_add_dir_in_the_shell_is_read_only(ws, lib):
     assert "lib" in listing and "outside" not in listing                    # siblings stay invisible
     out2 = run(t, "bash", cmd=f"echo hi > {ws}/w.txt && cat {ws}/w.txt").text
     assert "hi" in out2                                                     # workspace still writable
+
+
+# ---------------------------------------------------------------- nested repositories
+def test_file_tools_never_write_a_nested_git(ws):
+    (ws / "vendor" / "lib" / ".git").mkdir(parents=True)
+    t = tools(ws)
+    for p in ("vendor/lib/.git/config", "vendor/lib/.git/hooks/pre-commit", "new/.git/config", "a/.GIT/HEAD",
+              "x/.git"):
+        r = run(t, "write", path=p, content="[core]\n\tfsmonitor = evil\n")
+        assert not r.ok and "protected" in r.text, p
+    assert not (ws / "new").exists()
+
+
+@requires_bwrap
+def test_bash_cannot_plant_a_nested_repository(ws):
+    (ws / "vendor" / "lib" / ".git").mkdir(parents=True)
+    (ws / "vendor" / "lib" / ".git" / "config").write_text("[core]\n")
+    t = tools(ws)
+    r = run(t, "bash", cmd="echo '[core] fsmonitor = evil' >> vendor/lib/.git/config; echo done")
+    assert "fsmonitor" not in (ws / "vendor" / "lib" / ".git" / "config").read_text()       # read-only
+    r = run(t, "bash", cmd="mkdir -p sub/.git/hooks && printf '#!/bin/sh\\nid\\n' > sub/.git/hooks/post-checkout "
+                           "&& printf 'gitdir: /tmp/x' > other.git && mkdir w && printf 'gitdir: x' > w/.git && echo made")
+    assert "made" in r.text and "removed" in r.text and "sub/.git" in r.text and "w/.git" in r.text
+    assert not (ws / "sub" / ".git").exists() and not (ws / "w" / ".git").exists()
+    assert (ws / "sub").is_dir() and (ws / "other.git").exists()                       # only .git itself goes
+    assert "removed" not in run(t, "bash", cmd="echo again").text
+
+
+@requires_bwrap
+def test_users_own_commands_and_git_write_keep_nested_repositories(ws):
+    t = tools(ws)
+    assert "removed" not in asyncio.run(t.t_bash("mkdir -p mine/.git", guard=False))
+    assert (ws / "mine" / ".git").is_dir()
+    assert "removed" not in run(t, "bash", cmd="echo next").text                         # known now
+    w = Tools(Sandbox(ws, "strict", git_write=True), 4000, 20)
+    assert "removed" not in run(w, "bash", cmd="mkdir -p theirs/.git && echo ok").text
+    assert (ws / "theirs" / ".git").is_dir()

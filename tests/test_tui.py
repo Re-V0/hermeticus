@@ -371,3 +371,59 @@ def test_small_angel_without_sidebar(ws, server):
         app.tick_spinner()
         assert not mini.display
     run_app(ws, server, t, size=(90, 40))
+
+
+def test_commands_with_choices_open_a_menu(ws, server):
+    from hermeticus import agent as agent_mod
+    from hermeticus.tui import HermeticusApp, PickerScreen
+
+    async def main():
+        app = HermeticusApp(Config(url=server, workdir=str(ws)))
+        async with app.run_test(size=(150, 44)) as pilot:
+            await pilot.pause(0.5)
+
+            async def send(text):
+                p = app.query_one("#prompt")
+                p.load_text(text)
+                p.move_cursor(p.document.end)
+                await pilot.press("enter")
+                await pilot.pause(0.4)
+            await send("/approve")
+            assert isinstance(app.screen, PickerScreen) and app.screen.title_text == "Approvals"
+            await pilot.press("down", "enter")
+            await pilot.pause(0.4)
+            assert app.cfg.approve == "edits"
+            await send("/sandbox")
+            assert isinstance(app.screen, PickerScreen)
+            await pilot.press("escape")
+            await pilot.pause(0.3)
+            assert app.cfg.sandbox == "strict"
+            await send("/ctx")
+            await pilot.press("enter")                               # "show the cost": no restart, no loop
+            await pilot.pause(0.5)
+            assert not isinstance(app.screen, PickerScreen)
+            await send("/approve ask")                               # with an argument: no menu
+            assert not isinstance(app.screen, PickerScreen) and app.cfg.approve == "ask"
+            agent_mod.save_approval(app.agent.root, "bash:cargo")
+            await send("/approve")
+            assert any(v == "forget" for _, v in app.screen.items)
+            await pilot.press("end", "enter")
+            await pilot.pause(0.4)
+            assert agent_mod.saved_approvals(app.agent.root) == set()
+    asyncio.run(main())
+
+
+def test_always_in_this_project_is_remembered(ws, server):
+    from hermeticus.agent import Agent
+    from hermeticus.tools import needs_approval
+
+    class UI:
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+        async def confirm(self, name, args):
+            return "p"
+    a = Agent(Config(url=server, workdir=str(ws)), UI())
+    asyncio.run(a._run_tool("bash", {"cmd": "true"}, []))
+    assert "bash:true" in Agent(Config(url=server, workdir=str(ws)), UI()).allowed
+    assert not needs_approval("bash", {"cmd": "true"}, Agent(Config(url=server, workdir=str(ws)), UI()).allowed)

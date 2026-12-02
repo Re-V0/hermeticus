@@ -132,3 +132,18 @@ def test_write_append_builds_a_file_in_parts(ws):
     assert (ws / "big.c").read_text() == "int a;\nint b;\n"
     t.undo()
     assert not (ws / "big.c").exists()
+
+
+def test_edit_applies_several_changes_or_none(ws):
+    t = T(ws)
+    (ws / "m.py").write_text("a = 1\nb = 2\nc = 3\n")
+    r = run(t, "edit", path="m.py", edits=[{"old": "a = 1", "new": "a = 10"}, {"old": "c = 3", "new": "c = 30"}])
+    assert r.ok and "2 replacements" in r.text and (ws / "m.py").read_text() == "a = 10\nb = 2\nc = 30\n"
+    r = run(t, "edit", path="m.py", edits=[{"old": "b = 2", "new": "b = 20"}, {"old": "nope", "new": "x"}])
+    assert not r.ok and "edit 2 of 2" in r.text and "Nothing was changed" in r.text
+    assert (ws / "m.py").read_text() == "a = 10\nb = 2\nc = 30\n"
+    # later edits see the earlier ones; aliases and a JSON string work too
+    n, args = normalize("edit", {"path": "m.py", "changes": '[{"old_string": "b = 2", "new_string": "b = 3"}, {"old": "b = 3", "new": "b = 4"}]'})
+    r = asyncio.run(t.run(n, args))
+    assert r.ok and "b = 4" in (ws / "m.py").read_text()
+    assert not run(t, "edit", path="m.py").ok and not run(t, "edit", path="m.py", edits=[{"old": "", "new": "x"}]).ok

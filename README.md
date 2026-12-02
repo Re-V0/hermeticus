@@ -21,13 +21,14 @@ Supports [llama.cpp](https://github.com/ggml-org/llama.cpp), [Ollama](https://ol
 - The agent stays in the project directory, its shell runs in bubblewrap.
 - Build, auto-accept edits and read-only planning modes.
 - File editing, searching and shell execution.
-- Automatic syntax checks after edits.
+- Diagnostics after edits from a language server (clangd, pyright, rust-analyzer, gopls, …) where one is installed, otherwise syntax checks.
 - Session persistence and context compaction.
 - Undo, git diff and commit integration.
 - Context, token, GPU memory and energy usage statistics.
 - Model server management and benchmarking.
 - Image attachments for multimodal models.
 - Custom commands, hooks and themes.
+- Works inside [Zed](https://zed.dev)'s agent panel (Agent Client Protocol).
 
 ## Requirements
 
@@ -107,7 +108,26 @@ hermeticus . --plan
 | `/add-dir` | Add a read-only directory         |
 | `/help`    | Everything else                   |
 
+Commands with choices (`/approve`, `/sandbox`, `/server`, `/ctx`, `/bench`, `/effort`, `/theme`) open a menu when typed alone.
+
 Custom commands can be defined as Markdown files in `.hermeticus/commands/`.
+
+### Zed
+
+Hermeticus can run in Zed's agent panel. Add it to Zed's `settings.json`:
+
+```json
+"agent_servers": {
+  "Hermeticus": {
+    "type": "custom",
+    "command": "hermeticus",
+    "args": ["acp"],
+    "env": {}
+  }
+}
+```
+
+It works on the project Zed has open, in the same sandbox, with the same settings and server profiles. Zed shows the messages, the tool calls with their diffs and the task list, and asks for the approvals. The modes (ask, accept edits, plan, auto) are in Zed's mode menu.
 
 ## Sandboxing
 
@@ -118,7 +138,7 @@ I wanted the agent to work on a project, not have unrestricted access to my enti
 - Network access is disabled by default.
 - Environment variables are cleared, except for a short list such as `PATH` and `LANG`.
 - Additional directories and toolchains can be mounted read-only.
-- `.git` is read-only unless explicitly permitted.
+- `.git` is read-only unless explicitly permitted, nested repositories included; a repository the agent creates inside the project is removed again.
 - No unrestricted execution mode.
 
 The sandbox is not an absolute security guarantee. System directories such as `/etc` and `/sys` remain readable. Hermeticus itself and the model server run outside the sandbox.

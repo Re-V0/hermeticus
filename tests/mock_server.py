@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 import sys
 import threading
@@ -112,7 +113,12 @@ class H(BaseHTTPRequestHandler):
             elif action == "save":
                 time.sleep(STATE.get("save_delay", 0))         # a multi-GB cache takes a while to write
                 STATE["saved"][body["filename"]] = STATE["cached"]
+                if STATE.get("slot_dir"):                      # like llama-server: a file that outlives us
+                    (Path(STATE["slot_dir"]) / body["filename"]).write_text(STATE["cached"])
                 self._json({"id_slot": 0, "filename": body["filename"], "n_saved": len(STATE["cached"]) // 4})
+            elif STATE.get("slot_dir") and (Path(STATE["slot_dir"]) / body["filename"]).is_file():
+                STATE["cached"] = (Path(STATE["slot_dir"]) / body["filename"]).read_text()
+                self._json({"id_slot": 0, "filename": body["filename"], "n_restored": len(STATE["cached"]) // 4})
             elif body["filename"] in STATE["saved"]:
                 STATE["cached"] = STATE["saved"][body["filename"]]
                 self._json({"id_slot": 0, "filename": body["filename"], "n_restored": len(STATE["cached"]) // 4})
@@ -213,6 +219,7 @@ if __name__ == "__main__":
         port = int(args[args.index("--port") + 1])
     if "--slot-save-path" in args:
         STATE["slots"] = True
+        STATE["slot_dir"] = args[args.index("--slot-save-path") + 1]
     if "--mock-delay" in args:
         delay = float(args[args.index("--mock-delay") + 1])
         STATE["ready_at"] = time.time() + delay

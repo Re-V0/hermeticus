@@ -177,6 +177,9 @@ def test_tui_falls_back_to_a_running_server_and_lists_it(ws, llama_proc, ollama,
                 p.move_cursor(p.document.end)
                 await pilot.press("enter")
                 await pilot.pause(0.6)
+                if cmd == "/server":
+                    await pilot.press("enter")                        # the menu's first item: servers here
+                    await pilot.pause(0.6)
             text = " ".join(str(w.render()) for w in app.query(".note, .info"))
             assert "ollama" in text and "connected" in text and "saved server profile 'mock'" in text
             prof = tomllib.loads(srv.SERVERS_PATH.read_text())["profiles"]["mock"]
@@ -285,6 +288,9 @@ def test_tui_autostarts_the_default_profile_and_restarts_it(ws, mock_bin, monkey
             assert await until(pilot, lambda: (srv.running("mock") or {}).get("pid") not in (None, first))
             assert await until(pilot, lambda: app.online and not app.busy)
             assert not srv.alive(first)
+            # the conversation's prompt cache was saved before the stop and loaded into the new server
+            assert await until(pilot, lambda: "prompt cache restored" in
+                               " ".join(str(w.render()) for w in app.query(".info")))
     asyncio.run(main())
 
 
@@ -392,6 +398,8 @@ def test_tui_ctx_restarts_with_a_new_context(ws, mock_bin, tmp_path, monkeypatch
         async with app.run_test(size=(150, 44)) as pilot:
             assert await until(pilot, lambda: app.online and app.detected is not None)
             await send(app, pilot, "/ctx")
+            await pilot.press("enter")                       # the menu's first item: show
+            await pilot.pause(0.5)
             note = str(app.query(".note").last().render())
             assert "KV cache estimate" in note and "16k" in note and "sliding-window" in note and "free" in note
             await send(app, pilot, "/ctx 8k")
@@ -518,6 +526,8 @@ def test_tui_records_turns_and_runs_benchmarks(ws, bench_bin, tmp_path, monkeypa
             assert kinds.count("req") == 2 and kinds.count("turn") == 1
             assert all(r["profile"] == "mock" and r["flags"] for r in bench.read())
             await send(app, pilot, "/bench")
+            await pilot.press("enter")                       # the menu's first item: show
+            await pilot.pause(0.5)
             assert "Speed by server configuration" in str(app.query(".note").last().render())
             # agent scenario: own throw-away agent, no session files, the user's conversation untouched
             mine = list(app.agent.messages)

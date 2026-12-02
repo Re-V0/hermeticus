@@ -113,6 +113,9 @@ def tips(d: Detected, swa: bool | None = None) -> list[str]:
     if "--swa-full" not in f and swa is not False:
         out.append("no --swa-full: on SWA models (Inkling, Gemma 3) the prompt cache is often rebuilt "
                    "from scratch; --swa-full costs VRAM but keeps it")
+    if "--slot-save-path" not in f:
+        out.append("no --slot-save-path: the prompt cache is lost whenever the server restarts or another job "
+                   "takes the slot (Hermeticus adds it to the servers it starts)")
     if str(f.get("--parallel", "1")) not in ("1",):
         out.append(f"--parallel {f['--parallel']}: the context is split between slots; one agent needs 1")
     return out

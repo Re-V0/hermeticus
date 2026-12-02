@@ -26,7 +26,7 @@ except Exception:  # noqa: BLE001 - running from a source tree without metadata
 def parse(argv: list[str] | None = None) -> tuple[Config, argparse.Namespace]:
     cfg = Config.load()
     ap = argparse.ArgumentParser(prog="hermeticus", description=__doc__,
-                                 epilog="model servers: hermeticus serve [PROFILE] · "
+                                 epilog="in an editor (Zed, Agent Client Protocol): hermeticus acp · model servers: hermeticus serve [PROFILE] · "
                                         "hermeticus server status|start|stop|restart|logs [PROFILE]")
     ap.add_argument("dir", nargs="?", help="workspace directory (default: current)")
     ap.add_argument("-u", "--url", help=f"llama-server URL (default {cfg.url})")
@@ -104,6 +104,9 @@ async def headless(cfg: Config, ns: argparse.Namespace) -> int:
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "acp":                 # inside an editor (Zed): stdio JSON-RPC
+        from . import acp
+        raise SystemExit(acp.main())
     if len(sys.argv) > 1 and sys.argv[1] in ("serve", "server"):
         from . import server            # model server profiles: no TUI needed
         raise SystemExit(server.cli(sys.argv[1:]))

@@ -97,6 +97,7 @@ class Config:
     auto_compact: float = 0.80       # compact history above this fraction of n_ctx (0 = off)
     agents_md: bool = True           # include AGENTS.md / CLAUDE.md from workdir (max 3 KB)
     bash_timeout: int = 120
+    lsp: bool = True                 # diagnostics from a language server (clangd, pyright, rust-analyzer, …) if installed
     diagnostics: bool = True         # check a file (ruff, gcc -fsyntax-only, node --check, …) after each edit
     hooks: bool = True               # run hooks from hooks.toml (see hooks.py)
     theme: str = "native"            # desktop palette (KDE/GNOME); /theme lists hermeticus, tokyonight-moon, ...

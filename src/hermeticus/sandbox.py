@@ -78,6 +78,32 @@ def too_broad(d: Path) -> bool:
                                  for h in homes())
 
 
+def git_dirs(root: Path, seconds: float = 2.0) -> set[Path]:
+    """Every .git below root, the top one excepted (any spelling: .GIT is .git on macOS). A nested
+    repository's .git/config or hooks run code with the user's rights when the user runs git there."""
+    import time
+    deadline = time.monotonic() + seconds
+    found: set[Path] = set()
+    stack = [str(root)]
+    while stack and time.monotonic() < deadline:
+        d = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            if e.name.casefold() in PROTECTED:
+                if d != str(root):
+                    found.add(Path(e.path))
+                continue                             # never look inside a .git
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    stack.append(e.path)
+            except OSError:
+                continue
+    return found
+
+
 def opt_dirs(base: str = "/opt") -> list[Path]:
     """Software in /opt (CUDA, ROCm, vendor SDKs): entries installed by root that nobody else may write.
     A home directory or project that lives in /opt belongs to its user and is left out."""
@@ -147,6 +173,7 @@ class Sandbox:
         self.extra: list[Path] = []          # /add-dir: extra directories the agent may READ (never write)
         self.bwrap = shutil.which("bwrap")
         self._probe: str | None = None       # result of the trial run: None = not tried, "" = works
+        self.nested: set[Path] | None = None  # .git of nested repositories that were there before (read-only)
 
     def problem(self, retry: bool = False) -> str:
         """Why shell commands cannot run here, or ''. The sandbox is tried once for real: an installed
@@ -201,11 +228,21 @@ class Sandbox:
 
     def writable(self, p: str) -> Path:
         full = self.path(p)
-        top = full.relative_to(self.root).parts[:1]
-        if not self.git_write and top and (top[0].casefold() in PROTECTED        # .GIT is .git on macOS
-                                           or any(same_file(self.root / top[0], self.root / p) for p in PROTECTED)):
-            raise SandboxError(f"access denied: {p} is protected (.git is read-only)")
+        parts = full.relative_to(self.root).parts
+        if not self.git_write and parts and (any(x.casefold() in PROTECTED for x in parts)   # .GIT is .git on macOS
+                                             or any(same_file(self.root / parts[0], self.root / g) for g in PROTECTED)):
+            raise SandboxError(f"access denied: {p} is protected (no .git is writable, nested ones included)")
         return full
+
+    def new_git_dirs(self) -> list[Path]:
+        """Nested .git that appeared since the last look (the first look only records what is there)."""
+        now = git_dirs(self.root)
+        if self.nested is None:
+            self.nested = now
+            return []
+        new = sorted(now - self.nested)
+        self.nested = now
+        return new
 
     def inside(self, p: Path, read: bool = False) -> bool:
         try:
@@ -266,8 +303,12 @@ class Sandbox:
         for d in self.extra:                         # /add-dir: visible, read-only
             args += ["--ro-bind", str(d), str(d)]
         args += ["--bind", str(self.root), str(self.root)]
-        if not self.git_write and (self.root / ".git").exists():
-            args += ["--ro-bind", str(self.root / ".git"), str(self.root / ".git")]
+        if not self.git_write:
+            if self.nested is None:
+                self.nested = git_dirs(self.root)
+            for g in sorted({self.root / ".git"} | self.nested):
+                if g.exists() and not g.is_symlink():
+                    args += ["--ro-bind", str(g), str(g)]
         args += ["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
         if self.mode == "net":
             args += ["--share-net"]

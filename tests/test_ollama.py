@@ -112,6 +112,8 @@ def test_tui_ollama_ctx_profile_and_fallback(ws, ollama, monkeypatch):
             assert "using Ollama 0.40.17" in infos
             assert await until(pilot, lambda: "ollama 0.40.17" in str(app.query_one("#welcome-text").render()))
             await send(app, pilot, "/ctx")
+            await pilot.press("enter")                       # the menu's first item: show
+            await pilot.pause(0.5)
             assert "KV cache estimate" in str(app.query(".note").last().render())
             await send(app, pilot, "/ctx 32k")
             assert app.agent.server.n_ctx == 32768 and app.cfg.ollama_ctx == 32768

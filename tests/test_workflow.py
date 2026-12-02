@@ -117,7 +117,7 @@ def test_diagnostics_in_process_checks(ws):
 @requires_bwrap
 @pytest.mark.skipif(not shutil.which("gcc"), reason="gcc not installed")
 def test_edit_result_carries_compiler_errors(ws, server):
-    a = Agent(Config(url=server, workdir=str(ws)), UI())
+    a = Agent(Config(url=server, workdir=str(ws), lsp=False), UI())
     res = asyncio.run(a._run_tool("write", {"path": "m.c", "content": "int main(void) { return 0 }\n"}, []))
     assert res.ok and "[check: gcc]" in res.text and "error" in res.text
     res = asyncio.run(a._run_tool("write", {"path": "m.c", "content": "int main(void) { return 0; }\n"}, []))
