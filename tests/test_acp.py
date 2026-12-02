@@ -152,7 +152,8 @@ def test_home_as_project_and_unknown_methods_are_errors(editor):
     editor.call("initialize", {"protocolVersion": 1})
     r = editor.call("session/new", {"cwd": str(Path.home()), "mcpServers": []})
     assert r["error"]["code"] == -32602
-    assert editor.call("session/load", {"sessionId": "x", "cwd": "/", "mcpServers": []})["error"]["code"] == -32601
+    assert editor.call("session/load", {"sessionId": "nope", "cwd": "/", "mcpServers": []})["error"]["code"] == -32002
+    assert editor.call("session/fork", {"sessionId": "x"})["error"]["code"] == -32601
 
 
 def test_no_server_is_said_in_the_chat(tmp_path, ws):
@@ -175,3 +176,57 @@ def test_works_with_files_instead_of_pipes(tmp_path):
     with inp.open() as i, out.open("w") as o:
         subprocess.run([sys.executable, "-m", "hermeticus", "acp"], stdin=i, stdout=o, env=env, timeout=20, check=True)
     assert json.loads(out.read_text().splitlines()[0])["result"]["protocolVersion"] == 1
+
+
+def test_slash_commands(editor, ws):
+    editor.call("initialize", {"protocolVersion": 1})
+    (ws / ".hermeticus" / "commands").mkdir(parents=True)
+    (ws / ".hermeticus" / "commands" / "review.md").write_text("Review the code\nlook around $ARGUMENTS\n")
+    sid = editor.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+    menu = editor.updates("available_commands_update")[-1]["availableCommands"]
+    names = {c["name"] for c in menu}
+    assert {"undo", "compact", "diff", "help", "review"} <= names
+    assert next(c for c in menu if c["name"] == "effort")["input"]["hint"].startswith("none")
+
+    def say(text):
+        n = len(editor.msgs)
+        r = editor.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}, timeout=30)
+        assert r["result"]["stopReason"] == "end_turn"
+        return "".join(m["params"]["update"]["content"]["text"] for m in editor.msgs[n:]
+                       if m.get("method") == "session/update" and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+    assert "/undo" in say("/help") and "/review" in say("/help")
+    assert "Nothing to undo" in say("/undo")
+    say("edit it")                                               # the mock writes hello.txt
+    assert (ws / "hello.txt").exists()
+    assert "restored" in say("/undo") and not (ws / "hello.txt").exists()
+    assert "Effort: high" in say("/effort high")
+    assert "Changed in this session" in say("/diff") or "Not a git repository" in say("/diff")
+    assert "Done" in say("/review src")                          # a custom command runs as a prompt
+    assert "Added to AGENTS.md" in say("/remember use tabs") and "use tabs" in (ws / "AGENTS.md").read_text()
+
+
+def test_a_thread_comes_back_with_its_history_and_cache(server, tmp_path, ws):
+    import mock_server
+    mock_server.STATE["slots"] = True
+    e = Editor(server, tmp_path)
+    e.call("initialize", {"protocolVersion": 1})
+    sid = e.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+    e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "look around"}]}, timeout=30)
+    e.close()                                                    # Zed quits: the cache is saved on the way out
+    assert any(a == "save" for a, _ in mock_server.STATE["slot_calls"])
+
+    e = Editor(server, tmp_path)
+    try:
+        r = e.call("initialize", {"protocolVersion": 1})
+        assert r["result"]["agentCapabilities"]["loadSession"] is True
+        r = e.call("session/load", {"sessionId": sid, "cwd": str(ws), "mcpServers": []})
+        assert r["result"]["modes"]["currentModeId"] == "ask"
+        users = [u["content"]["text"] for u in e.updates("user_message_chunk")]
+        assert users == ["look around"]
+        calls = e.updates("tool_call")
+        assert calls and calls[0]["status"] == "completed" and calls[0]["kind"] == "read"
+        assert any("Done" in u["content"]["text"] for u in e.updates("agent_message_chunk"))
+        e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "look around"}]}, timeout=30)
+        assert any("prompt cache restored" in u["content"]["text"] for u in e.updates("agent_thought_chunk"))
+    finally:
+        e.close()

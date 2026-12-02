@@ -129,7 +129,7 @@ The entry it adds to Zed's `settings.json`:
 }
 ```
 
-It works on the project Zed has open, in the same sandbox, with the same settings and server profiles. Zed shows the messages, the tool calls with their diffs and the task list, and asks for the approvals. The modes (ask, accept edits, plan, auto) are in Zed's mode menu.
+It works on the project Zed has open, in the same sandbox, with the same settings and server profiles. Zed shows the messages, the tool calls with their diffs and the task list, and asks for the approvals. The modes (ask, accept edits, plan, auto) are in Zed's mode menu. Hermeticus's commands are in Zed's `/` menu (`/undo`, `/compact`, `/context`, `/diff`, `/effort`, your own commands, …), and a thread reopened from Zed's history continues where it stopped, with its prompt cache.
 
 ## Sandboxing
 

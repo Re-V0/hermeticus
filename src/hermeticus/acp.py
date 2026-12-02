@@ -24,7 +24,9 @@ from . import __version__
 from . import server as srv
 from . import setup
 from .gguf import human
-from .agent import Agent
+from .agent import INTERNAL, Agent
+from .config import DATA_DIR
+from .llm import text_of
 from .config import Config
 from .llm import Timings
 from .sandbox import SandboxError
@@ -40,6 +42,21 @@ MODES = [  # id, name, description -> (mode, approve)
     ("auto", "Auto", "Run everything without asking (still in the sandbox)"),
 ]
 TODO_STATUS = {"todo": "pending", "doing": "in_progress", "done": "completed"}
+# The editor's / menu: (name, description, hint for the argument or "")
+COMMANDS = [
+    ("undo", "Take back the last turn and restore the files it changed", ""),
+    ("compact", "Summarize the conversation to free context", ""),
+    ("context", "How full the context window is", ""),
+    ("diff", "Changes in the working tree (git), or of this session", "all"),
+    ("init", "Write AGENTS.md for this project", ""),
+    ("memory", "Show AGENTS.md", ""),
+    ("remember", "Add a line to AGENTS.md", "note"),
+    ("effort", "How long the model thinks", "none | minimal | low | medium | high | max"),
+    ("sandbox", "Network for the agent's shell", "strict | net"),
+    ("server", "Model servers running here", ""),
+    ("help", "Hermeticus commands", ""),
+]
+EFFORTS = ("none", "minimal", "low", "medium", "high", "max")
 
 
 def log(*a: Any) -> None:
@@ -57,6 +74,16 @@ class Session:
         self.task: asyncio.Task | None = None
         self.calls: list[str] = []                 # ids of tool calls waiting for their result
         self.connected = False
+        self.kv_mark = -1                          # requests counted when the prompt cache was last saved
+        self.kv_pending = False                    # a loaded conversation: bring its prompt cache back first
+        self.custom = custom_commands(self.agent.root)
+        f = self.agent.session_file                # one file per thread, even for two threads in one second
+        if f.exists() or any(s.agent.session_file == f for s in conn.sessions.values()):
+            self.agent.session_file = f.with_name(f"{f.stem}-{uuid.uuid4().hex[:6]}.json")
+
+    @property
+    def stem(self) -> str:
+        return self.agent.session_file.stem
 
     # ---- UI (agent.py's UI protocol) ----
     def _update(self, update: dict) -> None:
@@ -187,14 +214,139 @@ class Session:
         return "" if self.connected else f"'{name}' started, but does not answer at {p.url}."
 
     async def prompt(self, blocks: list[dict]) -> str:
+        text, images = self.text_of(blocks)
+        if text.startswith("/") and not images:
+            name, _, arg = text[1:].partition(" ")
+            if name in self.custom:
+                template = self.custom[name][1]
+                text = template.replace("$ARGUMENTS", arg) if "$ARGUMENTS" in template else \
+                    template + ("\n\n" + arg if arg else "")
+            elif name in [c[0] for c in COMMANDS]:
+                await self.command(name, arg.strip())
+                return "end_turn"
         if not self.connected and (why := await self.ensure_server()):
             self.content(why)
             return "end_turn"
-        text, images = self.text_of(blocks)
+        if self.kv_pending:
+            self.kv_pending = False
+            if note := await self.kv_restore():
+                self.info(note)
         before = self.agent.stats.requests
         await self.agent.turn(text, images or None)
         steps = self.agent.stats.requests - before
         return "max_turn_requests" if steps >= self.agent.cfg.max_steps else "end_turn"
+
+    # ---- the prompt cache of a thread (llama-server with --slot-save-path) ----
+    def _kv_ok(self) -> bool:
+        a = self.agent
+        return bool(self.connected and a.server.backend == "llama.cpp" and a.server.build and a.cfg.kv_slots)
+
+    async def kv_save(self) -> None:
+        """Keep the thread's prompt cache on disk, so reopening it in the editor does not re-read it all."""
+        a = self.agent
+        if not self._kv_ok() or len(a.messages) <= 1 or a.stats.requests == self.kv_mark:
+            return
+        a.save()
+        name = f"hermeticus-{a.session_file.stem}.bin"
+        if await a.client.slot("save", name):
+            self.kv_mark = a.stats.requests
+            srv.kv_remember(a.session_file.name, name, a.cfg.url, a.server.model)
+            await asyncio.to_thread(srv.prune_kv, max(1, a.cfg.kv_keep))
+
+    async def kv_restore(self) -> str:
+        a = self.agent
+        if not self._kv_ok():
+            return ""
+        name = srv.kv_lookup(a.session_file.name, a.cfg.url, a.server.model)
+        res = await a.client.slot("restore", name) if name else None
+        if not res:
+            return ""
+        self.kv_mark = a.stats.requests
+        return f"prompt cache restored ({res.get('n_restored') or res.get('n_read') or 0} tokens)"
+
+    def replay(self) -> None:
+        """A loaded thread, told to the editor as it happened (session/load)."""
+        results = {m.get("tool_call_id"): text_of(m.get("content")) for m in self.agent.messages if m["role"] == "tool"}
+        for m in self.agent.messages[1:]:
+            if m["role"] == "user":
+                text = text_of(m["content"])
+                if text.startswith("Summary of the"):
+                    self.reasoning("Summary of the earlier conversation:\n" + text.split("\n", 1)[-1])
+                elif not text.startswith(INTERNAL):
+                    self._update({"sessionUpdate": "user_message_chunk",
+                                  "content": {"type": "text", "text": text.split("\n\n<file path=")[0]}})
+            elif m["role"] == "assistant":
+                if m.get("content"):
+                    self.content(m["content"])
+                for c in m.get("tool_calls") or []:
+                    from .tools import normalize, parse_args
+                    name, args = normalize(c["function"]["name"], parse_args(c["function"].get("arguments")))
+                    out = results.get(c.get("id"), "")
+                    self._update({"sessionUpdate": "tool_call", "toolCallId": f"old_{c.get('id', uuid.uuid4().hex)}",
+                                  "title": title(name, args), "kind": KINDS.get(name, "other"),
+                                  "status": "failed" if out.startswith("error") else "completed",
+                                  "locations": self._location(args), "rawInput": args,
+                                  "content": [{"type": "content", "content": {"type": "text",
+                                                                               "text": "```\n" + clip(out, 2000) + "\n```"}}]})
+        if self.agent.tools.todos:
+            self._update({"sessionUpdate": "plan", "entries": [
+                {"content": text, "priority": "medium", "status": TODO_STATUS.get(st, "pending")}
+                for st, text in self.agent.tools.todos]})
+
+    async def command(self, name: str, arg: str) -> None:
+        """A / command typed in the editor; its answer is a message in the thread."""
+        a = self.agent
+        out = ""
+        if name == "help":
+            rows = [f"- `/{n}`{' ' + h if h else ''}: {d}" for n, d, h in COMMANDS]
+            rows += [f"- `/{n}`: {d}" for n, (d, _) in self.custom.items()]
+            out = "**Hermeticus commands**\n\n" + "\n".join(rows)
+        elif name == "undo":
+            files, prev = a.undo()
+            out = ("Nothing to undo in this conversation." if not files and not prev else
+                   "Took back the last turn" + (f" and restored {', '.join(files)}" if files else "")
+                   + (f". It was: _{prev[:200]}_" if prev else "."))
+        elif name in ("compact", "context", "init"):
+            if not self.connected and (why := await self.ensure_server()):
+                out = why
+            elif name == "compact":
+                summary = await a.compact()
+                a.save()
+                out = (f"**Summary that now replaces the conversation**\n\n{summary}" if summary
+                       else "Nothing to compact yet.")
+            elif name == "context":
+                b = await a.breakdown()
+                n = b.get("n_ctx") or 0
+                pct = f" ({b['total'] / n:.0%} of {n})" if n else ""
+                out = (f"**Context: {b['total']} tokens{pct}**\n\n- system prompt: {b['system']}\n"
+                       f"- tool definitions: {b['tools']}\n- conversation: {b['history']}"
+                       + (f"\n\nIt is compacted above {a.cfg.auto_compact:.0%}." if a.cfg.auto_compact else ""))
+            else:
+                from .agent import INIT_PROMPT
+                await a.turn(INIT_PROMPT)
+                return
+        elif name == "diff":
+            out = await asyncio.to_thread(diff_text, a, arg in ("all", "--all"))
+        elif name == "memory":
+            f = a.root / "AGENTS.md"
+            out = f"**{f.name}**\n\n" + (f.read_text()[:3000] if f.exists() else "_(none yet: /init writes one)_")
+        elif name == "remember":
+            out = f"Added to {a.remember(arg).name}: {arg}" if arg else "Usage: /remember a note for every session here"
+        elif name == "effort":
+            if arg in EFFORTS:
+                a.cfg.effort = arg
+                await a.refresh_base()
+            out = f"Effort: {a.cfg.effort}" + ("" if arg in EFFORTS or not arg else f" (one of {', '.join(EFFORTS)})")
+        elif name == "sandbox":
+            if arg in ("strict", "net"):
+                a.cfg.sandbox = a.sandbox.mode = arg
+            out = f"Sandbox: {a.sandbox.describe()} (strict = no network)"
+        elif name == "server":
+            found = await srv.scan(a.cfg.url, headers=a.cfg.auth(a.cfg.url))
+            rows = [f"- {d.kind} at {d.url}: {d.model or '?'}" + (f", context {d.n_ctx}" if d.n_ctx else "")
+                    + (" **(connected)**" if d.url.rstrip("/") == a.cfg.url.rstrip("/") else "") for d in found]
+            out = "**Model servers here**\n\n" + ("\n".join(rows) or f"none answers (configured: {a.cfg.url})")
+        self.content(out)
 
     def text_of(self, blocks: list[dict]) -> tuple[str, list[str]]:
         """The prompt as one message: text, files the editor attached (as Hermeticus attaches @files),
@@ -225,6 +377,42 @@ class Session:
     def mode_id(self) -> str:
         c = self.agent.cfg
         return "plan" if c.mode == "plan" else c.approve if c.approve in ("ask", "edits", "auto") else "ask"
+
+
+def custom_commands(root: Path) -> dict[str, tuple[str, str]]:
+    """Your own /commands (as in the terminal): name -> (description, prompt template)."""
+    from .config import CONFIG_PATH
+    out: dict[str, tuple[str, str]] = {}
+    for folder in (CONFIG_PATH.parent / "commands", root / ".hermeticus" / "commands"):
+        if not folder.is_dir():
+            continue
+        for f in sorted(folder.glob("*.md")):
+            text = f.read_text("utf-8", "replace").strip()
+            if text:
+                first, _, rest = text.partition("\n")
+                out[f.stem] = (first.lstrip("# ").strip()[:60], rest.strip() or first)
+    return out
+
+
+def diff_text(agent: Agent, everything: bool) -> str:
+    """What /diff shows, as Markdown. git runs as the user, without the repository's diff drivers."""
+    import subprocess
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-c", "core.pager=cat", "-c", "diff.external=", "-c", "color.ui=never", *args],
+                              cwd=agent.root, capture_output=True, text=True, timeout=20)
+    if git("rev-parse", "--is-inside-work-tree").returncode != 0:
+        ch = agent.tools.changes
+        return ("Not a git repository, and nothing was changed here yet." if not ch else
+                "**Changed in this session**\n\n" + "\n".join(f"- {p}: +{a} -{d}" for p, (a, d) in ch.items()))
+    status = git("status", "--short").stdout.rstrip()
+    if not status:
+        return "Working tree clean."
+    base = "HEAD" if git("rev-parse", "HEAD").returncode == 0 else "--cached"
+    lines = git("diff", "--no-ext-diff", "--no-textconv", base).stdout.splitlines()
+    limit = 600 if everything else 120
+    more = f"\n… {len(lines) - limit} more lines (/diff all)" if len(lines) > limit else ""
+    return f"**git status**\n```\n{status}\n```\n```diff\n" + "\n".join(lines[:limit]) + f"\n```{more}"
 
 
 def rel_uri(uri: str, root: Path) -> str:
@@ -271,6 +459,17 @@ class Connection:
         self._write({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         return await fut
 
+    @staticmethod
+    def modes(s: Session) -> dict:
+        return {"currentModeId": s.mode_id(),
+                "availableModes": [{"id": i, "name": n, "description": d} for i, n, d in MODES]}
+
+    def announce_commands(self, s: Session) -> None:
+        cmds = [{"name": n, "description": d, **({"input": {"hint": h}} if h else {})} for n, d, h in COMMANDS]
+        cmds += [{"name": n, "description": d or "your command"} for n, (d, _) in s.custom.items()]
+        self.notify("session/update", {"sessionId": s.sid, "update": {"sessionUpdate": "available_commands_update",
+                                                                        "availableCommands": cmds}})
+
     def reply(self, mid: Any, result: Any = None, error: tuple[int, str] | None = None) -> None:
         msg: dict = {"jsonrpc": "2.0", "id": mid}
         if error:
@@ -295,6 +494,11 @@ class Connection:
         for s in self.sessions.values():                             # the editor went away
             if s.task:
                 s.task.cancel()
+            try:                                                     # keep each thread's cache for next time
+                await asyncio.wait_for(s.kv_save(), 60)
+            except Exception as e:  # noqa: BLE001 - a lost cache costs time, never work
+                log("kv save:", repr(e))
+            s.agent.save()
             await s.agent.close()
 
     async def dispatch(self, msg: dict) -> None:
@@ -304,7 +508,7 @@ class Connection:
                 self.initialized = True
                 self.reply(mid, {
                     "protocolVersion": PROTOCOL_VERSION,
-                    "agentCapabilities": {"loadSession": False,
+                    "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "audio": False,
                                                                  "embeddedContext": True}},
                     "agentInfo": {"name": "hermeticus", "title": "Hermeticus", "version": __version__},
@@ -312,16 +516,33 @@ class Connection:
             elif not self.initialized and mid is not None:
                 self.reply(mid, error=(-32600, "initialize first"))
             elif method == "session/new":
-                sid = f"sess_{uuid.uuid4().hex[:16]}"
                 try:
-                    s = Session(self, sid, p.get("cwd") or ".")
+                    s = Session(self, "", p.get("cwd") or ".")
                 except SandboxError as e:
                     self.reply(mid, error=(-32602, str(e)))
                     return
+                sid = s.sid = s.stem                      # the id is the session file: session/load finds it
                 self.sessions[sid] = s
-                self.reply(mid, {"sessionId": sid, "modes": {
-                    "currentModeId": s.mode_id(),
-                    "availableModes": [{"id": i, "name": n, "description": d} for i, n, d in MODES]}})
+                self.reply(mid, {"sessionId": sid, "modes": self.modes(s)})
+                self.announce_commands(s)
+            elif method == "session/load":
+                sid = str(p.get("sessionId", ""))
+                path = DATA_DIR / "sessions" / f"{sid}.json"
+                if "/" in sid or not path.is_file():
+                    self.reply(mid, error=(-32002, f"no saved Hermeticus session {sid}"))
+                    return
+                try:
+                    s = Session(self, sid, p.get("cwd") or ".")
+                    s.agent.load(path)                    # moves to the session's own directory
+                except (SandboxError, OSError, ValueError, KeyError) as e:
+                    self.reply(mid, error=(-32602, f"cannot load {sid}: {e}"))
+                    return
+                s.agent.session_file = path
+                s.kv_pending = True
+                self.sessions[sid] = s
+                s.replay()
+                self.reply(mid, {"modes": self.modes(s)})
+                self.announce_commands(s)
             elif method == "session/set_mode":
                 s = self.sessions.get(p.get("sessionId", ""))
                 if not s:

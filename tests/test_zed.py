@@ -1,5 +1,4 @@
 """Opening Zed from Hermeticus. A fake zeditor records what it was asked: no window ever opens."""
-import json
 import os
 import sys
 from pathlib import Path
