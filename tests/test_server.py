@@ -277,7 +277,8 @@ def test_tui_autostarts_the_default_profile_and_restarts_it(ws, mock_bin, monkey
             assert await until(pilot, lambda: app.online and not app.busy and not app.queue)
             first = srv.running("mock")["pid"]
             assert first in app.started_pids
-            assert await until(pilot, lambda: any(m["role"] == "assistant" for m in app.agent.messages))
+            assert await until(pilot, lambda: not app.busy
+                               and any(m["role"] == "assistant" for m in app.agent.messages))
             p.load_text("/server restart")
             p.move_cursor(p.document.end)
             await pilot.press("enter")

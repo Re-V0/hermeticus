@@ -110,7 +110,7 @@ def test_tui_ollama_ctx_profile_and_fallback(ws, ollama, monkeypatch):
             assert await until(pilot, lambda: app.online and app.agent.server.backend == "ollama")
             infos = " ".join(str(w.render()) for w in app.query(".info"))
             assert "using Ollama 0.40.17" in infos
-            assert "ollama 0.40.17" in str(app.query_one("#welcome-text").render())
+            assert await until(pilot, lambda: "ollama 0.40.17" in str(app.query_one("#welcome-text").render()))
             await send(app, pilot, "/ctx")
             assert "KV cache estimate" in str(app.query(".note").last().render())
             await send(app, pilot, "/ctx 32k")
