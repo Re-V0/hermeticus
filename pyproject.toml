@@ -1,6 +1,6 @@
 [project]
 name = "hermeticus"
-version = "0.9.10"
+version = "0.9.11"
 description = "Token-frugal terminal coding agent for local llama.cpp models"
 readme = "README.md"
 license = "MPL-2.0"

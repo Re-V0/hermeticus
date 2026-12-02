@@ -6,6 +6,8 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import asyncio
 
+import pytest
+
 from hermeticus.sandbox import Sandbox
 from hermeticus.tools import Tools, clip, needs_approval, normalize, parse_args
 
@@ -85,6 +87,29 @@ def test_approval_rules():
     assert not needs_approval("bash", {"cmd": "cargo build"}, {"bash:cargo"})
     assert needs_approval("edit", {}, set()) and not needs_approval("edit", {}, {"edit"})
     assert not needs_approval("read", {}, set()) and not needs_approval("todo", {}, set())
+
+
+@pytest.mark.parametrize("cmd", [
+    "sort -o out.txt in.txt", "sort -uo out.txt in.txt", "sort --output=out in", "sort --out=out in",
+    "sort --output out in", "sort '-o' out in", "sort -o\\ out in", "sort --compress-program=sh in",
+    "git diff --output=x", "git diff --out=x", "git log -p --output x", "git show --output=x HEAD",
+    "git diff --ext-diff", "uniq in.txt out.txt", "uniq -c in out", "tree -o x", "tree -H . -R",
+    "file -C -m magic", "file --compile", "rg --pre ./run x", "rg --pre-glob '*' --pre=sh x",
+    "find . -fprintf out %p", "find . -fls out", "find . -fprint0 out", "find . -okdir rm {} ;",
+    "git branch evil", "git branch -D main", "git branch -m a b", "git -C .. status",
+    "ls | sort -o x", "cat a && uniq a b", "sort \"unclosed"])
+def test_commands_that_write_or_run_programs_need_approval(cmd):
+    assert needs_approval("bash", {"cmd": cmd}, set()), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "sort in.txt", "sort -u -k2,2 in.txt", "sort -t, -k1 a.csv", "uniq -c in.txt", "uniq in.txt",
+    "cat a | sort | uniq -c", "tree -L 2", "file -i x", "rg -n --glob '*.py' pattern", "git diff",
+    "git diff --stat HEAD~1", "git log --oneline -5", "git show HEAD:README.md", "git branch",
+    "git branch -a", "git branch --show-current", "find . -name '*.py' -print", "grep -rn 'a;b' src",
+    "cut --output-delimiter=, -f1 a"])
+def test_read_only_commands_still_need_no_approval(cmd):
+    assert not needs_approval("bash", {"cmd": cmd}, set()), cmd
 
 
 def test_clip_keeps_head_and_tail():

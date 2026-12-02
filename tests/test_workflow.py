@@ -258,3 +258,15 @@ def test_diff_outside_git_lists_session_changes(ws, server):
             await send(app, pilot, "/diff")
             assert "hello.txt" in str(app.query(".note").last().render())
     asyncio.run(main())
+
+
+@requires_bwrap
+def test_plan_mode_blocks_read_only_commands_that_write(ws, server):
+    """sort -o, git diff --output and friends looked read-only to plan mode and to approvals."""
+    (ws / "in.txt").write_text("b\na\n")
+    a = Agent(Config(url=server, workdir=str(ws), mode="plan", approve="auto"), UI())
+    for cmd in ("sort -o out.txt in.txt", "sort --out=out.txt in.txt", "uniq in.txt out.txt", "sort '-o' out.txt in.txt"):
+        res = asyncio.run(a._run_tool("bash", {"cmd": cmd}, []))
+        assert not res.ok and "PLAN mode" in res.text, cmd
+    assert not (ws / "out.txt").exists()
+    assert asyncio.run(a._run_tool("bash", {"cmd": "sort in.txt"}, [])).ok

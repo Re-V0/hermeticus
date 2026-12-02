@@ -32,6 +32,19 @@ READ_ONLY_TOOLS = {"read", "ls", "grep", "ask", "todo"}
 SAFE_CMDS = {"ls", "cat", "head", "tail", "wc", "pwd", "rg", "grep", "file", "stat", "tree", "du",
              "echo", "which", "uname", "diff", "sort", "uniq", "cut", "nl", "basename", "dirname", "realpath"}
 SAFE_GIT = {"status", "diff", "log", "show", "branch", "blame"}
+# Options that make a "safe" command write a file or run another program: (short letters, long names).
+# Long names count in any abbreviation (--out=x is --output=x for GNU tools and git).
+WRITING_OPTIONS = {
+    "sort": ("o", ("output", "compress-program")),
+    "tree": ("oR", ("output",)),             # -R with -H writes 00Tree.html into every directory
+    "file": ("C", ("compile",)),
+    "rg": ("", ("pre", "pre-glob")),
+    "git diff": ("", ("output", "ext-diff")),
+    "git log": ("", ("output", "ext-diff")),
+    "git show": ("", ("output", "ext-diff")),
+}
+FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+GIT_BRANCH_LISTING = {"-a", "-r", "-v", "-vv", "-l", "--list", "--all", "--remotes", "--verbose", "--show-current"}
 
 # Names small models commonly use instead of ours.
 ARG_ALIASES = {
@@ -459,21 +472,62 @@ def needs_approval(name: str, args: dict, allowed: set[str]) -> bool:
         if re.search(r"[<>`]|\$\(|(?<!&)&(?!&)|\n", cmd):
             return True
         # Pipelines/chains are fine when every segment is a safe read-only command.
-        segments = [seg.split() for seg in re.split(r"&&|\|\||;|\|", cmd)]
-        if all(not w or _safe_words(w) for w in segments):
+        segments = _segments(cmd)
+        if all(w is not None and (not w or _safe_words(w)) for w in segments):
             return False
-        if len(segments) > 1:
+        if len(segments) > 1 or not segments[0]:
             return True
         return f"bash:{segments[0][0]}" not in allowed
     return True
 
 
+def _segments(cmd: str) -> list[list[str] | None]:
+    """The commands of a pipeline or chain, each as the shell's words (quotes removed, so 'a;b' stays
+    one word and '-o' is -o). [None] when the quoting cannot be told: then it is not safe."""
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars=";&|")
+    lex.whitespace_split = True
+    out: list[list[str] | None] = [[]]
+    try:
+        for tok in lex:
+            if tok in (";", "&&", "||", "|", "&", ";;", "|&"):
+                out.append([])
+            else:
+                out[-1].append(tok)
+    except ValueError:
+        return [None]
+    return out
+
+
+def _writes(words: list[str], short: str, longs: tuple[str, ...]) -> bool:
+    for w in words:
+        if w == "--":
+            break
+        if w.startswith("--"):
+            name = w[2:].split("=", 1)[0]
+            if name and any(n.startswith(name) for n in longs):
+                return True
+        elif w.startswith("-") and len(w) > 1 and set(w[1:]) & set(short):
+            return True
+    return False
+
+
 def _safe_words(words: list[str]) -> bool:
-    if words[0] in SAFE_CMDS:
-        return True
-    if words[0] == "git" and len(words) > 1 and words[1] in SAFE_GIT:
-        return True
-    return words[0] == "find" and not ({"-exec", "-execdir", "-delete", "-ok", "-fprint"} & set(words))
+    """A command that only reads: a safe program without options that make it write or run others."""
+    cmd, rest = words[0], words[1:]
+    if cmd == "git":
+        if not rest or rest[0] not in SAFE_GIT:
+            return False
+        if rest[0] == "branch":                      # anything but listing creates, moves or deletes
+            return set(rest[1:]) <= GIT_BRANCH_LISTING
+        cmd, rest = f"git {rest[0]}", rest[1:]
+    elif cmd == "find":
+        return not (FIND_ACTIONS & set(rest))
+    elif cmd not in SAFE_CMDS:
+        return False
+    if cmd == "uniq" and len([w for w in rest if not w.startswith("-") or w == "-"]) > 1:
+        return False                                 # uniq IN OUT writes OUT
+    short, longs = WRITING_OPTIONS.get(cmd, ("", ()))
+    return not _writes(rest, short, longs)
 
 
 def approval_key(name: str, args: dict) -> str:
