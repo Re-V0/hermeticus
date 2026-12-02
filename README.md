@@ -41,17 +41,27 @@ Optional: `ripgrep`, Nerd Font, `wl-clipboard` or `xclip`.
 
 Without bubblewrap, shell execution is disabled.
 
-macOS might work without shell execution, but I haven't tested it. Windows is not supported.
+macOS and FreeBSD work without shell execution; I only test them in CI. Windows is not supported.
 
 ## Installation
 
-Using [uv](https://docs.astral.sh/uv/):
+Packages for Arch Linux, Debian and Ubuntu, Fedora, FreeBSD and macOS are on the [releases page](https://github.com/Re-V0/hermeticus/releases). Apart from the Arch one, they bring their own Python libraries and need only Python 3.11 or newer.
+
+```sh
+sudo pacman -U hermeticus-*-any.pkg.tar.zst      # Arch Linux
+sudo apt install ./hermeticus_*_all.deb          # Debian, Ubuntu
+sudo dnf install ./hermeticus-*.noarch.rpm       # Fedora
+sudo pkg add hermeticus-*-freebsd*.pkg           # FreeBSD
+tar -xzf hermeticus-*-macos.tar.gz               # macOS: then run bin/hermeticus
+```
+
+From source, using [uv](https://docs.astral.sh/uv/):
 
 ```sh
 uv tool install .
 ```
 
-Arch Linux:
+Arch Linux, from source:
 
 ```sh
 ./packaging/arch/build.sh --nocheck
