@@ -151,6 +151,6 @@ def test_mac_developer_tools_run(ws):
     subprocess.run(["git", "init", "-q", str(ws)], check=True)
     (ws / "m.c").write_text('#include <stdio.h>\nint main(void){puts("COMPILED");return 0;}\n')
     out = sh(Sandbox(ws), "git status --short >/dev/null && echo GIT-OK; cc m.c -o m 2>&1 && ./m; "
-                          "gcc -fsyntax-only m.c 2>&1 && echo GCC-OK; command -v cc")
+                          "gcc -fsyntax-only m.c 2>&1 && echo GCC-OK; command -v cc gcc")
     assert "GIT-OK" in out and "COMPILED" in out and "GCC-OK" in out, out
-    assert "xcrun" not in out and "cache" not in out and "/usr/bin/cc" not in out, out
+    assert "xcrun" not in out and "cache" not in out and "/usr/bin/" not in out, out

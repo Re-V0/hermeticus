@@ -138,7 +138,8 @@ def test_env_whitelist(ws, monkeypatch):
         assert env["HOME"] == str(sb.scratch / "home") and env["TMPDIR"] == str(sb.scratch / "tmp")
     else:
         assert env["HOME"] == str(Path.home())
-    assert set(env) <= set(os.environ) | {"HOME", "TERM", "NO_COLOR", "PAGER", "GIT_PAGER", "TMPDIR", "PWD"}
+    mac = {"DEVELOPER_DIR", "SDKROOT"} if sys.platform == "darwin" else set()   # the developer tools, found outside
+    assert set(env) <= set(os.environ) | {"HOME", "TERM", "NO_COLOR", "PAGER", "GIT_PAGER", "TMPDIR", "PWD"} | mac
 
 
 # ---------------------------------------------------------------- /add-dir (read-only extra directories)

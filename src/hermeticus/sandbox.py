@@ -452,6 +452,19 @@ class Sandbox:
         shell = "/bin/bash" if os.access("/bin/bash", os.X_OK) else "/bin/sh"
         return [str(self.runner), "-p", profile, shell, "-c", cmd]
 
+    def _mac_aliases(self, dev_path: str) -> list[str]:
+        """Xcode has no gcc or g++ of its own (only /usr/bin's xcrun shims): link them to clang in a
+        bin dir of the scratch, so they do not go through xcrun either."""
+        bin_dir = self.scratch / "bin"
+        if not bin_dir.is_dir():
+            bin_dir.mkdir()
+            dirs = [Path(d) for d in dev_path.split(":")]
+            for alias, real in (("gcc", "clang"), ("g++", "clang++")):
+                if not any((d / alias).exists() for d in dirs):
+                    if src := next((d / real for d in dirs if (d / real).exists()), None):
+                        (bin_dir / alias).symlink_to(src)
+        return [str(bin_dir)]
+
     def env(self) -> dict[str, str]:
         """Whitelisted environment. Also used for the bwrap process itself: bwrap's own init becomes
         PID 1 in the sandbox, and /proc/1/environ would otherwise expose the parent's full env."""
@@ -462,7 +475,8 @@ class Sandbox:
             dev = mac_developer_env()
             env.update({k: v for k, v in dev.items() if k != "PATH"})
             if dev.get("PATH"):
-                env["PATH"] = dev["PATH"] + ":" + env.get("PATH", "/usr/bin:/bin")
+                env["PATH"] = ":".join([dev["PATH"], *self._mac_aliases(dev["PATH"]),
+                                        env.get("PATH", "/usr/bin:/bin")])
         env.update(HOME=home, TERM="dumb", NO_COLOR="1", PAGER="cat", GIT_PAGER="cat",
                    TMPDIR=tmp, PWD=str(self.root))
         return env
