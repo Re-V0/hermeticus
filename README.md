@@ -18,7 +18,7 @@ Supports [llama.cpp](https://github.com/ggml-org/llama.cpp), [Ollama](https://ol
 
 - Minimal system prompt (~700 characters) and eight tools.
 - Prompt cache reuse, including between sessions.
-- The agent stays in the project directory, its shell runs in bubblewrap.
+- The agent stays in the project directory, its shell runs in bubblewrap (Linux) or sandbox-exec (macOS).
 - Build, auto-accept edits and read-only planning modes.
 - File editing, searching and shell execution.
 - Diagnostics after edits from a language server (clangd, pyright, rust-analyzer, gopls, …) where one is installed, otherwise syntax checks.
@@ -32,9 +32,9 @@ Supports [llama.cpp](https://github.com/ggml-org/llama.cpp), [Ollama](https://ol
 
 ## Requirements
 
-- Linux
+- Linux or macOS
 - Python >= 3.11
-- Bubblewrap
+- Bubblewrap on Linux (macOS has sandbox-exec built in)
 - A model with tool calling support
 - llama-server, Ollama or a compatible API endpoint
 
@@ -42,7 +42,7 @@ Optional: `ripgrep`, Nerd Font, `wl-clipboard` or `xclip`.
 
 Without bubblewrap, shell execution is disabled.
 
-macOS and FreeBSD work without shell execution; I only test them in CI. Windows is not supported.
+I use Hermeticus on Linux; macOS and FreeBSD I only test in CI. FreeBSD works without shell execution. Windows is not supported.
 
 ## Installation
 
@@ -136,7 +136,7 @@ It works on the project Zed has open, in the same sandbox, with the same setting
 I wanted the agent to work on a project, not have unrestricted access to my entire filesystem.
 
 - File operations are restricted to the project directory.
-- Shell commands run inside bubblewrap.
+- Shell commands run inside bubblewrap on Linux and sandbox-exec on macOS. On macOS the shell sees the system and the developer tools, but not `/Users`, `/Volumes` or the shared temp directories, and gets a private home and temp directory of its own.
 - Network access is disabled by default.
 - Environment variables are cleared, except for a short list such as `PATH` and `LANG`.
 - Additional directories and toolchains can be mounted read-only.
