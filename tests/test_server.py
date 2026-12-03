@@ -721,6 +721,66 @@ def test_autostart_is_seamless_when_the_model_fits(ws, mock_bin, monkeypatch):
     asyncio.run(main(False))
 
 
+def test_startup_choices_rank_last_used_fitting_fast_first():
+    from hermeticus.setup import Choice, rank, speeds
+    c = [Choice("profile:a", "a", fits=True, default=True), Choice("profile:b", "b", fits=True, speed=20.0),
+         Choice("profile:big", "big", fits=False, last=True), Choice("ollama:q", "q", fits=True),
+         Choice("profile:c", "c", fits=None, speed=50.0)]
+    assert [x.name for x in rank(c)] == ["b", "a", "q", "c", "big"]   # last used but too big: not first
+    c[1].last, c[2].last = True, False
+    c[1].fits = None
+    assert rank(c)[0].name == "b"                                       # last used and maybe fits
+    assert speeds([{"profile": "a", "tg": 10.0}, {"profile": "a", "tg": 14.0}, {"profile": "", "tg": 9.0},
+                   {"profile": "b", "tg": 0.0}]) == {"a": 14.0}
+
+
+def test_startup_menu_counts_down_to_the_best_choice(ws, mock_bin, monkeypatch):
+    """Several profiles: a menu whose best item (here the last used one) starts by itself; a key stops
+    the countdown and the choice is remembered for the next start."""
+    from hermeticus import config, setup
+    from hermeticus.tui import CountdownPicker, HermeticusApp
+    b, model = mock_bin
+    port = free_port()
+    write_profiles(f'default = "first"\n[profiles.first]\nbin = "{b}"\nmodel = "{model}"\nport = {port}\n'
+                   f'[profiles.second]\nbin = "{b}"\nmodel = "{model}"\nport = {port}\nargs = ["--jinja"]\n')
+    monkeypatch.setattr(srv, "LLAMA_PORTS", (port,))
+    monkeypatch.setattr(srv, "gpus", lambda *a: [])
+    monkeypatch.setattr(srv, "OLLAMA_PORT", free_port())
+    monkeypatch.setattr(setup, "profile_fits", lambda p: (True, 2 << 30, 30 << 30))
+    saved = {}
+    monkeypatch.setattr("hermeticus.tui.save_setting", lambda k, v: saved.__setitem__(k, v))
+
+    async def until(pilot, cond, t=15.0):
+        for _ in range(int(t / 0.1)):
+            if cond():
+                return True
+            await pilot.pause(0.1)
+        return False
+
+    async def main(wait):
+        app = HermeticusApp(Config(url=f"http://127.0.0.1:{port}", workdir=str(ws), server_pick_seconds=1,
+                                   last_server="profile:second"))
+        async with app.run_test(size=(150, 44)) as pilot:
+            assert await until(pilot, lambda: isinstance(app.screen, CountdownPicker))
+            menu = app.screen
+            assert [v for _, v in menu.items] == ["profile:second", "profile:first", "", "setup"]
+            assert "last used" in menu.items[0][0] and "second" in str(menu.query_one("#pick-hint").render())
+            if not wait:
+                await pilot.press("down")                         # stops the clock, highlights 'first'
+                await pilot.pause(1.5)
+                assert app.screen is menu
+                await pilot.press("enter")
+            assert await until(pilot, lambda: app.online and not app.busy)
+            want = "second" if wait else "first"
+            assert srv.running(want)
+            assert app.cfg.last_server == f"profile:{want}"
+            assert saved.get("last_server") == (None if wait else "profile:first")   # written only on change
+            for pid in app.started_pids:
+                await asyncio.to_thread(srv.stop, pid, 5)
+    asyncio.run(main(True))
+    asyncio.run(main(False))
+
+
 def test_profile_need_counts_model_kv_and_caches(tmp_path):
     from hermeticus import setup
     m = tmp_path / "m.gguf"

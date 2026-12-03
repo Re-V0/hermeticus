@@ -203,6 +203,41 @@ def profile_fits(p: "srv.Profile") -> tuple[bool | None, int, int]:
     return (None if not need or not have else need <= have), need, have
 
 
+@dataclass
+class Choice:
+    """Something the startup menu can start: a server profile or an Ollama model."""
+    value: str                     # "profile:NAME" | "ollama:MODEL"
+    name: str
+    detail: str = ""               # model file or Ollama tags
+    fits: bool | None = None       # in the free memory now (None: cannot tell)
+    need: int = 0
+    have: int = 0
+    speed: float = 0.0             # median generation tok/s measured with this profile (bench.summary)
+    last: bool = False             # what was used last time
+    default: bool = False          # servers.toml's default
+
+
+def rank(choices: list[Choice]) -> list[Choice]:
+    """Best first: last used (if it can fit), then what fits, profiles before Ollama models, the fastest
+    measured, servers.toml's default, the order they were written in."""
+    fit = {True: 0, None: 1, False: 2}
+
+    def key(ic):
+        i, c = ic
+        return (not (c.last and c.fits is not False), fit[c.fits], not c.value.startswith("profile:"),
+                -c.speed, not c.default, i)
+    return [c for _, c in sorted(enumerate(choices), key=key)]
+
+
+def speeds(rows: list[dict]) -> dict[str, float]:
+    """Fastest median generation speed per profile from bench.summary() rows."""
+    out: dict[str, float] = {}
+    for r in rows:
+        if r.get("profile") and r.get("tg"):
+            out[r["profile"]] = max(out.get(r["profile"], 0.0), r["tg"])
+    return out
+
+
 def contexts(m: Model) -> list[int]:
     """Context sizes to offer: up to what the model was trained for."""
     top = m.train_ctx or MAX_AUTO_CTX

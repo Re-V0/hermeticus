@@ -79,7 +79,7 @@ Or simply run `hermeticus` inside your project directory.
 
 Hermeticus detects running local model servers. `/setup` can find local GGUF models and configure llama-server, including context size and memory requirements.
 
-When no server runs, Hermeticus starts your default profile by itself if the model fits in the free memory, and asks first (with the numbers) when it does not. `server_autostart` changes that: `ask`, `always` or `never`. Nothing is ever downloaded.
+When no server runs, Hermeticus shows a menu of your profiles (and the models of a running Ollama), best first: the one you used last, then what fits in the free memory, then the fastest one measured by `/bench`. If it fits, it starts by itself after 5 seconds (`server_pick_seconds`); any key stops the countdown. With a single profile that fits there is no menu at all. `server_autostart` changes that: `ask` (menu, no countdown), `always` (the best one, no menu) or `never`. In Zed the default profile wakes up with your first message. Nothing is ever downloaded.
 
 ### CLI
 

@@ -103,8 +103,13 @@ class Config:
     theme: str = "native"            # desktop palette (KDE/GNOME); /theme lists hermeticus, tokyonight-moon, ...
     nerd_font: bool = field(default_factory=default_nerd_font)   # powerline glyphs (default: detected)
     sidebar: bool = True
-    server_autostart: str = "auto"   # no server answering: start the default profile. auto = without asking when it
-                                     # fits in the free memory (asks otherwise) | ask | always | never
+    server_autostart: str = "auto"   # no server answering at startup: auto = a menu of profiles and Ollama models,
+                                     # the best one starts by itself after server_pick_seconds (one profile that
+                                     # fits starts without a menu) | ask (menu, no countdown) | always (the best
+                                     # one, no menu) | never
+    server_pick_seconds: int = 5     # the startup menu's countdown (0 = wait for a choice)
+    last_server: str = ""            # written when a profile is started or an Ollama model picked: the startup
+                                     # menu puts it first ("profile:NAME" | "ollama:MODEL")
     setup_offer: bool = True         # offer /setup when there is no model server and no profile yet
     kv_slots: bool = True            # servers started by Hermeticus get --slot-save-path: the prompt cache is
                                      # saved on exit and /cd, and restored by /resume, -c and /cd -

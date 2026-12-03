@@ -553,7 +553,7 @@ class PickerScreen(Box):
             else:
                 yield Static(escape(self.title_text), classes="q")
             yield OptionList(*[Option(label) for label, _ in self.items], id="pick")
-            yield Static(self.HINT)
+            yield Static(self.HINT, id="pick-hint")
 
     HINT = "[dim]↑↓ select · enter confirm · esc cancel[/]"
 
@@ -570,6 +570,55 @@ class PickerScreen(Box):
     @on(OptionList.OptionSelected, "#pick")
     def sel(self, ev: OptionList.OptionSelected) -> None:
         self.dismiss(self.items[ev.option_index][1])
+
+
+class CountdownPicker(PickerScreen):
+    """A picker that takes the highlighted item by itself after some seconds; any key stops the clock."""
+
+    def __init__(self, title: str, items: list[tuple[str, str]], seconds: int, current: int = 0):
+        super().__init__(title, items, current=current)
+        self.left = seconds
+        self.timer = None
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        if self.left > 0:
+            self.timer = self.set_interval(1.0, self._tick)
+            self._show()
+
+    def _show(self) -> None:
+        hint = self.query_one("#pick-hint", Static)
+        if self.timer is None:
+            hint.update(self.HINT)
+            return
+        ol = self.query_one("#pick", OptionList)
+        label = re.sub(r"(?<!\\)\[[^\]]*\]", "", self.items[ol.highlighted or 0][0]).split("  ")[0].replace("\\[", "[")
+        hint.update(f"[b]{escape(label)}[/] starts in {self.left} s [dim]· any key stops the countdown · "
+                    f"enter now · esc cancel[/]")
+
+    def stop(self) -> None:
+        if self.timer is not None:
+            self.timer.stop()
+            self.timer = None
+            self._show()
+
+    def _tick(self) -> None:
+        self.left -= 1
+        if self.left > 0:
+            self._show()
+            return
+        ol = self.query_one("#pick", OptionList)
+        self.stop()
+        self.dismiss(self.items[ol.highlighted or 0][1])
+
+    def on_key(self, event) -> None:
+        if event.key != "enter":
+            self.stop()
+
+    @on(OptionList.OptionHighlighted, "#pick")
+    def moved(self, ev: OptionList.OptionHighlighted) -> None:
+        if ev.option_index != self.current:
+            self.stop()
 
 
 class BenchUI:
@@ -1027,6 +1076,7 @@ class HermeticusApp(App):
             await a.refresh_base()
         self.online = answered(si)
         self._remember_model(name)
+        self._remember_server(f"ollama:{name}")
         self.servers = await srv.scan(self.cfg.url, headers=self.cfg.auth(self.cfg.url))
         self._refresh_view()
         if announce:
@@ -1162,17 +1212,23 @@ class HermeticusApp(App):
                 return
         name = srv.default_profile()
         mode = self.cfg.server_autostart
-        if name and mode != "never":
-            fits, need, have = await asyncio.to_thread(setup.profile_fits, srv.profiles()[name])
-            room = (f" It needs about {gguf.human(need)}; {gguf.human(have)} is free." if need and have else "")
-            go = mode == "always" or (mode == "auto" and fits is True) or await self.push_screen_wait(PickerScreen(
-                f"No model server is running. Start profile '{name}'?" + room,
-                [(f"Start {escape(name)}  [dim]{escape(srv.profiles()[name].url)}[/]", "y"),
-                 ("Not now", "")])) == "y"
-            if go:
-                self.worker = self.server_action("start", name)
-                return
         ollama = [d for d in others if d.kind == "ollama"]
+        if name and mode != "never":
+            choices = await self._startup_choices(ollama)
+            if choices:
+                choice = await self._pick_startup(choices, mode)
+                if choice.startswith("profile:"):
+                    self.worker = self.server_action("start", choice[8:])
+                    return
+                if choice.startswith("ollama:"):
+                    await self._use_ollama_model(choice[7:])
+                    return
+                if choice == "setup":
+                    await self._setup_wizard()
+                    return
+                await self.info(f"no llama-server answers at {self.cfg.url}. /model or /server start starts "
+                                f"one, /setup finds other models.")
+                return
         if ollama:
             old = self.cfg.url
             await self.agent.use_server(ollama[0].url)
@@ -1202,6 +1258,66 @@ class HermeticusApp(App):
         hint = (f" /server start launches profile '{name}'." if name else
                 " /setup makes a server profile, /server use URL connects to another server, and /model retries.")
         await self.info(f"no llama-server answers at {self.cfg.url}.{hint}")
+
+    async def _startup_choices(self, ollama: list) -> list[setup.Choice]:
+        """Profiles (with whether they fit, their measured speed) and the models of a running Ollama,
+        best first."""
+        from .llm import OllamaClient
+        profs = srv.profiles()
+        default, last = srv.default_profile(), self.cfg.last_server
+        fast = setup.speeds(await asyncio.to_thread(bench.summary))
+        choices = []
+        for n, p in profs.items():
+            fits, need, have = await asyncio.to_thread(setup.profile_fits, p)
+            choices.append(setup.Choice(f"profile:{n}", n, Path(p.model).name or p.backend, fits, need, have,
+                                        fast.get(n, 0.0), last == f"profile:{n}", n == default))
+        if ollama:
+            probe = OllamaClient(ollama[0].url, headers=self.cfg.auth(ollama[0].url))
+            try:
+                ms = await probe.models()
+            except (httpx.HTTPError, ValueError):
+                ms = []
+            finally:
+                await probe.close()
+            used = last.removeprefix("ollama:") if last.startswith("ollama:") else self.cfg.ollama_last_model
+            for m in ms:
+                tags = " · ".join(x for x in (m["params"], m["quant"]) if x)
+                choices.append(setup.Choice(f"ollama:{m['name']}", m["name"], f"Ollama · {tags}" if tags
+                                            else "Ollama", True, last=not last.startswith("profile:")
+                                            and m["name"] == used))
+        return setup.rank(choices)
+
+    async def _pick_startup(self, choices: list[setup.Choice], mode: str) -> str:
+        """What to start when nothing answers: by itself (always; auto with one profile that fits) or
+        from a menu whose first item starts after server_pick_seconds (auto)."""
+        best = choices[0]
+        if mode == "always" or (mode == "auto" and len(choices) == 1 and best.fits is True):
+            return best.value
+        items = []
+        for c in choices:
+            bits = [escape(c.detail)] if c.detail else []
+            if c.need and c.have:
+                bits.append(f"~{gguf.human(c.need)} of {gguf.human(c.have)} free")
+            if c.speed:
+                bits.append(f"{c.speed:.1f} t/s")
+            if c.last:
+                bits.append("last used")
+            warn = "  [$warning]does not fit[/]" if c.fits is False else ""
+            items.append((f"[b]{escape(c.name)}[/]  [dim]{' · '.join(bits)}[/]{warn}", c.value))
+        items += [("Not now", ""), ("[dim]Look for other models  /setup[/]", "setup")]
+        if len(choices) == 1:
+            room = f" It needs about {gguf.human(best.need)}; {gguf.human(best.have)} is free." \
+                if best.need and best.have else ""
+            title = f"No model server is running. Start profile '{best.name}'?" + room
+        else:
+            title = "No model server is running. Which model?"
+        seconds = self.cfg.server_pick_seconds if mode == "auto" and best.fits is True else 0
+        return await self.push_screen_wait(CountdownPicker(title, items, max(0, int(seconds)))) or ""
+
+    def _remember_server(self, value: str) -> None:
+        if value != self.cfg.last_server:
+            self.cfg.last_server = value
+            save_setting("last_server", value)
 
     # ---- first-run setup ----
     @work(exclusive=True, group="setup")
@@ -3097,6 +3213,7 @@ class HermeticusApp(App):
         if not ok:
             self.mascot_pose = "sad"
             return
+        self._remember_server(f"profile:{name}")
         if not same_url(p.url, self.cfg.url) or p.backend == "ollama":
             await self.agent.use_server(p.url)
         if p.backend == "ollama":
