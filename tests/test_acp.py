@@ -9,7 +9,11 @@ from pathlib import Path
 
 import pytest
 
-SRC = Path(__file__).resolve().parent.parent / "src"
+import hermeticus
+
+# where the tests import Hermeticus from: src/ in a checkout, the package's own directory when an
+# installed package is tested (/usr/lib/hermeticus, not on python3's path by itself)
+SRC = Path(hermeticus.__file__).resolve().parent.parent
 
 
 class Editor:
