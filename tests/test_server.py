@@ -764,7 +764,8 @@ def test_startup_menu_counts_down_to_the_best_choice(ws, mock_bin, monkeypatch):
             assert await until(pilot, lambda: isinstance(app.screen, CountdownPicker))
             menu = app.screen
             assert [v for _, v in menu.items] == ["profile:second", "profile:first", "", "setup"]
-            assert "last used" in menu.items[0][0] and "second" in str(menu.query_one("#pick-hint").render())
+            assert "last used" in menu.items[0][0]
+            assert await until(pilot, lambda: "second" in str(menu.query_one("#pick-hint").render()))
             if not wait:
                 await pilot.press("down")                         # stops the clock, highlights 'first'
                 await pilot.pause(1.5)
