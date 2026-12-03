@@ -160,10 +160,13 @@ class Session:
         opts = [{"optionId": str(i), "name": o, "kind": "allow_once"} for i, o in enumerate(options[:9])]
         opts.append({"optionId": "skip", "name": "No answer" if options else "Go ahead",
                      "kind": "reject_once" if options else "allow_once"})
+        cid = self.calls[0] if self.calls else f"ask_{uuid.uuid4().hex[:8]}"
+        if not self.calls:                                       # the editor must know the call it asks about
+            self._update({"sessionUpdate": "tool_call", "toolCallId": cid, "title": question, "kind": "other",
+                          "status": "pending"})
         res = await self.conn.request("session/request_permission", {
             "sessionId": self.sid, "options": opts,
-            "toolCall": {"toolCallId": self.calls[0] if self.calls else f"ask_{uuid.uuid4().hex[:8]}",
-                         "title": question, "kind": "other", "status": "pending"}})
+            "toolCall": {"toolCallId": cid, "title": question, "kind": "other", "status": "pending"}})
         outcome = (res or {}).get("outcome") or {}
         oid = outcome.get("optionId") if outcome.get("outcome") == "selected" else None
         if oid and oid.isdigit() and int(oid) < len(options):
@@ -172,7 +175,9 @@ class Session:
 
     # ---- the session's work ----
     async def ensure_server(self) -> str:
-        """Connect to the model server; offer to start the default profile when none answers. '' or why not."""
+        """Connect to the model server, starting the default profile when none answers. Everything shows
+        in the editor as a tool call ("Start noumen"), so the thread never just waits in silence.
+        '' or why not."""
         a = self.agent
         try:
             si = await a.connect()
@@ -186,31 +191,52 @@ class Session:
         if not name or mode == "never":
             return (f"No model server answers at {a.cfg.url}. Start one (llama-server or Ollama), or run "
                     f"`hermeticus` in a terminal once: /setup makes a server profile.")
-        fits, need, have = await asyncio.to_thread(setup.profile_fits, srv.profiles()[name])
-        room = f" It needs about {human(need)}; {human(have)} is free." if need and have else ""
-        if mode == "always" or (mode == "auto" and fits is True):
-            pass                                             # seamless: it fits, just start it
-        else:
-            res = await self.conn.request("session/request_permission", {
-                "sessionId": self.sid,
-                "options": [{"optionId": "start", "name": f"Start '{name}'", "kind": "allow_once"},
-                            {"optionId": "no", "name": "Not now", "kind": "reject_once"}],
-                "toolCall": {"toolCallId": f"server_{uuid.uuid4().hex[:8]}", "kind": "execute",
-                             "title": f"No model server is running. Start profile '{name}'?{room}",
-                             "status": "pending"}})
-            outcome = (res or {}).get("outcome") or {}
-            if outcome.get("optionId") != "start":
-                return f"No model server answers at {a.cfg.url}."
         p = srv.profiles()[name]
+        cid = f"server_{uuid.uuid4().hex[:8]}"
+        # announced first: an editor only shows a permission question for a tool call it knows
+        self._update({"sessionUpdate": "tool_call", "toolCallId": cid, "title": f"Start the model server '{name}'",
+                      "kind": "execute", "status": "pending", "rawInput": {"command": shlex_join(p.argv())}})
+
+        def done(status: str, text: str) -> None:
+            self._update({"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": status,
+                          "content": [{"type": "content", "content": {"type": "text", "text": text}}]})
+        loading = await asyncio.to_thread(srv.port_listening, p.port)        # started elsewhere, still loading
+        if not loading:
+            fits, need, have = await asyncio.to_thread(setup.profile_fits, p)
+            room = f" It needs about {human(need)}; {human(have)} is free." if need and have else ""
+            if not (mode == "always" or (mode == "auto" and fits is True)):
+                res = await self.conn.request("session/request_permission", {
+                    "sessionId": self.sid,
+                    "options": [{"optionId": "start", "name": f"Start '{name}'", "kind": "allow_once"},
+                                {"optionId": "no", "name": "Not now", "kind": "reject_once"}],
+                    "toolCall": {"toolCallId": cid, "kind": "execute", "status": "pending",
+                                 "title": f"No model server is running. Start '{name}'?{room}"}})
+                outcome = (res or {}).get("outcome") or {}
+                if outcome.get("optionId") != "start":
+                    done("failed", "not started")
+                    return f"No model server answers at {a.cfg.url}."
+        self._update({"sessionUpdate": "tool_call_update", "toolCallId": cid, "status": "in_progress"})
+        last = [0.0]
+
+        def progress(line: str, secs: float) -> None:            # the server's log, every few seconds
+            if secs - last[0] >= 3 and line.strip():
+                last[0] = secs
+                self._update({"sessionUpdate": "tool_call_update", "toolCallId": cid, "content": [
+                    {"type": "content", "content": {"type": "text", "text": f"{secs:.0f}s · {line.strip()[-160:]}"}}]})
         try:
-            pid = await asyncio.to_thread(srv.start, p, a.cfg.kv_slots)
-            self.info(f"starting {name}…")
-            await srv.wait_ready(p, pid)
-        except srv.ServerStartError as e:
+            if loading:
+                await wait_health(p.url, 600, progress)
+            else:
+                pid = await asyncio.to_thread(srv.start, p, a.cfg.kv_slots)
+                await srv.wait_ready(p, pid, on_progress=progress)
+        except (srv.ServerStartError, TimeoutError) as e:
+            done("failed", str(e)[:2000])
             return f"Could not start '{name}': {e}"
         await a.use_server(p.url)
         si = await a.connect()
         self.connected = bool(si.n_ctx or si.model not in ("", "?"))
+        done("completed" if self.connected else "failed",
+             f"{name} is ready at {p.url}" if self.connected else f"no answer at {p.url}")
         return "" if self.connected else f"'{name}' started, but does not answer at {p.url}."
 
     async def prompt(self, blocks: list[dict]) -> str:
@@ -377,6 +403,29 @@ class Session:
     def mode_id(self) -> str:
         c = self.agent.cfg
         return "plan" if c.mode == "plan" else c.approve if c.approve in ("ask", "edits", "auto") else "ask"
+
+
+def shlex_join(argv: list[str]) -> str:
+    import shlex
+    return shlex.join(argv)
+
+
+async def wait_health(url: str, timeout: float, progress) -> None:
+    """Wait for a server another program is starting (its port listens, /health says 503 meanwhile)."""
+    import time
+
+    import httpx
+    t0 = time.monotonic()
+    async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=1.0)) as client:
+        while time.monotonic() - t0 < timeout:
+            try:
+                if (await client.get(f"{url}/health")).status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            progress("loading the model (started elsewhere)", time.monotonic() - t0)
+            await asyncio.sleep(1.0)
+    raise TimeoutError(f"{url} did not become ready in {timeout:.0f}s")
 
 
 def custom_commands(root: Path) -> dict[str, tuple[str, str]]:

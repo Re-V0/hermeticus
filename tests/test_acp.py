@@ -15,9 +15,10 @@ SRC = Path(__file__).resolve().parent.parent / "src"
 class Editor:
     """Plays Zed: starts `hermeticus acp`, sends requests, answers permission requests."""
 
-    def __init__(self, url: str, tmp: Path, answers=("y",)):
+    def __init__(self, url: str, tmp: Path, answers=("y",), **extra_env):
         env = {**os.environ, "PYTHONPATH": str(SRC), "HERMETICUS_URL": url, "HERMETICUS_SERVER_AUTOSTART": "never",
-               "XDG_CONFIG_HOME": str(tmp / "cfg"), "XDG_DATA_HOME": str(tmp / "data"), "XDG_STATE_HOME": str(tmp / "st")}
+               "XDG_CONFIG_HOME": str(tmp / "cfg"), "XDG_DATA_HOME": str(tmp / "data"), "XDG_STATE_HOME": str(tmp / "st"),
+               **extra_env}
         self.p = subprocess.Popen([sys.executable, "-m", "hermeticus", "acp"], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True, bufsize=1)
         self.msgs: list[dict] = []
@@ -230,3 +231,77 @@ def test_a_thread_comes_back_with_its_history_and_cache(server, tmp_path, ws):
         assert any("prompt cache restored" in u["content"]["text"] for u in e.updates("agent_thought_chunk"))
     finally:
         e.close()
+
+
+def _profile(tmp_path, port, delay="2"):
+    b = tmp_path / "fake-llama-server"
+    b.write_text(f"#!/bin/sh\nexec {sys.executable} {Path(__file__).parent / 'mock_server.py'} --mock-delay {delay} \"$@\"\n")
+    b.chmod(0o755)
+    model = tmp_path / "tiny.gguf"
+    model.write_text("gguf")
+    cfg = tmp_path / "cfg" / "hermeticus"
+    cfg.mkdir(parents=True, exist_ok=True)
+    (cfg / "servers.toml").write_text(f'default = "mock"\n[profiles.mock]\nbin = "{b}"\nmodel = "{model}"\nport = {port}\n')
+
+
+def _stop_started(tmp_path):
+    import signal
+    for f in (tmp_path / "st" / "hermeticus").glob("server-*.json"):
+        try:
+            os.killpg(json.loads(f.read_text())["pid"], signal.SIGTERM)
+        except (OSError, ValueError, KeyError):
+            pass
+
+
+@pytest.mark.parametrize("autostart,answers,asked", [("always", (), False), ("auto", ("start",), True)])
+def test_zed_wakes_the_model_up_itself(tmp_path, ws, autostart, answers, asked):
+    """No server runs: the first message starts the default profile, shown as a tool call that the
+    question (if any) refers to, with the loading in it, and then gets its answer."""
+    from test_server import free_port
+    port = free_port()
+    _profile(tmp_path, port)
+    e = Editor(f"http://127.0.0.1:{port}", tmp_path, answers=answers, HERMETICUS_SERVER_AUTOSTART=autostart)
+    try:
+        e.call("initialize", {"protocolVersion": 1})
+        sid = e.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+        r = e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "look around"}]}, timeout=40)
+        assert r["result"]["stopReason"] == "end_turn"
+        start = e.updates("tool_call")[0]
+        assert start["title"].startswith("Start the model server 'mock'") and start["kind"] == "execute"
+        asks = [m["params"]["toolCall"]["toolCallId"] for m in e.msgs if m.get("method") == "session/request_permission"]
+        assert (start["toolCallId"] in asks) == asked
+        ups = [u for u in e.updates("tool_call_update") if u["toolCallId"] == start["toolCallId"]]
+        assert ups[-1]["status"] == "completed" and "ready" in ups[-1]["content"][0]["content"]["text"]
+        assert any("Done" in u["content"]["text"] for u in e.updates("agent_message_chunk"))
+    finally:
+        e.close()
+        _stop_started(tmp_path)
+
+
+def test_a_server_already_loading_is_waited_for_not_started_twice(tmp_path, ws):
+    from test_server import free_port
+    port = free_port()
+    _profile(tmp_path, port)
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).parent / "mock_server.py"), str(port), "--mock-delay", "3"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        import socket
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        e = Editor(f"http://127.0.0.1:{port}", tmp_path, HERMETICUS_SERVER_AUTOSTART="auto")
+        try:
+            e.call("initialize", {"protocolVersion": 1})
+            sid = e.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+            e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "look around"}]}, timeout=40)
+            assert not [m for m in e.msgs if m.get("method") == "session/request_permission"]
+            assert not list((tmp_path / "st" / "hermeticus").glob("server-*.json"))    # nothing new started
+            assert any("Done" in u["content"]["text"] for u in e.updates("agent_message_chunk"))
+        finally:
+            e.close()
+    finally:
+        proc.kill()
+        proc.wait()
