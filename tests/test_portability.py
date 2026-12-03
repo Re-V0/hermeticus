@@ -131,6 +131,7 @@ def test_net_mode_binds_the_real_resolv_conf(ws, monkeypatch):
     assert "/run/NetworkManager/resolv.conf" not in Sandbox(ws, "strict").argv("true")
 
 
+@linux_only                                               # bwrap is the Linux backend
 def test_blocked_namespaces_disable_the_shell_and_the_checks(ws, tmp_path, monkeypatch):
     fake = tmp_path / "bin" / "bwrap"
     fake.parent.mkdir()
