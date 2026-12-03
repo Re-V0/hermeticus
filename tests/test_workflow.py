@@ -129,7 +129,7 @@ def test_edit_result_carries_compiler_errors(ws, server):
 HOOKS = """
 [[after_edit]]
 glob = "*.txt"
-run = "sed -i 's/TODO/DONE/' {file}"
+run = "sed -i.bak 's/TODO/DONE/' {file}"
 
 [[before_bash]]
 match = "rm -rf"

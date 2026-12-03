@@ -123,6 +123,7 @@ def test_shell_falls_back(ws, monkeypatch):
     assert sb.shell() == "/bin/sh"
 
 
+@linux_only
 def test_net_mode_binds_the_real_resolv_conf(ws, monkeypatch):
     real = Path.resolve
     monkeypatch.setattr(Path, "resolve", lambda self, *a: Path("/run/NetworkManager/resolv.conf")

@@ -38,6 +38,13 @@ def test_profile_net_mode_and_git_write():
     assert "(allow network*)" in p and "(deny file-write*" not in p
 
 
+def test_profile_lets_the_users_own_commands_make_a_nested_repo():
+    agent = seatbelt_profile(Path("/w"), "strict", False, Path("/s"))
+    own = seatbelt_profile(Path("/w"), "strict", False, Path("/s"), new_git=True)
+    assert '#"^/w/(.*/)?[.][Gg][Ii][Tt](/|$)"' in agent
+    assert '#"^/w/[.][Gg][Ii][Tt](/|$)"' in own and "(.*/)?" not in own      # the project's own stays
+
+
 def test_profile_quotes_odd_paths():
     p = seatbelt_profile(Path('/Users/me/a "b" (1).c'), "strict", False, Path("/s"))
     assert '(subpath "/Users/me/a \\"b\\" (1).c")' in p
@@ -85,10 +92,10 @@ def test_mac_home_tmp_and_neighbours_are_hidden(ws, tmp_path, secret_home):
 @requires_sandbox
 def test_mac_nothing_is_written_outside(ws, tmp_path):
     sb = Sandbox(ws)
-    out = sh(sb, f"touch {tmp_path / 'outside'} 2>&1; touch {Path.home() / '.hermeticus-x'} 2>&1; "
+    out = sh(sb, f"touch {tmp_path / 'new-file'} 2>&1; touch {Path.home() / '.hermeticus-x'} 2>&1; "
                  f"touch /tmp/hermeticus-x 2>&1; echo DONE")
     assert "DONE" in out
-    assert not (tmp_path / "outside").exists() and not (Path.home() / ".hermeticus-x").exists()
+    assert not (tmp_path / "new-file").exists() and not (Path.home() / ".hermeticus-x").exists()
     assert not Path("/tmp/hermeticus-x").exists()
 
 
@@ -137,7 +144,13 @@ def test_mac_add_dir_is_read_only(ws, tmp_path):
 @pytest.mark.skipif(not (shutil.which("git") and os.path.exists("/Library/Developer/CommandLineTools")
                          or os.path.exists("/Applications/Xcode.app")), reason="no developer tools")
 def test_mac_developer_tools_run(ws):
-    """git and the C compiler go through xcrun: they must work inside the profile."""
+    """git and the C compiler run straight from the developer dir (not via xcrun, whose cache the
+    shell may not write): no complaints on stderr."""
+    import subprocess
+    shutil.rmtree(ws / ".git")
+    subprocess.run(["git", "init", "-q", str(ws)], check=True)
     (ws / "m.c").write_text('#include <stdio.h>\nint main(void){puts("COMPILED");return 0;}\n')
-    out = sh(Sandbox(ws), "git status --short >/dev/null && echo GIT-OK; cc m.c -o m 2>&1 && ./m")
-    assert "GIT-OK" in out and "COMPILED" in out, out
+    out = sh(Sandbox(ws), "git status --short >/dev/null && echo GIT-OK; cc m.c -o m 2>&1 && ./m; "
+                          "gcc -fsyntax-only m.c 2>&1 && echo GCC-OK; command -v cc")
+    assert "GIT-OK" in out and "COMPILED" in out and "GCC-OK" in out, out
+    assert "xcrun" not in out and "cache" not in out and "/usr/bin/cc" not in out, out

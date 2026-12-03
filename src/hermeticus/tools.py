@@ -406,7 +406,7 @@ class Tools:
     async def t_bash(self, cmd: str, timeout: int | None = None, guard: bool = True) -> str:
         """Run a command in the sandbox. guard: a nested .git the command created is removed again
         (the user's own !commands pass guard=False)."""
-        argv = self.sb.command(cmd)
+        argv = self.sb.command(cmd, new_git=not guard)
         limit = timeout or self.bash_timeout
         proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.STDOUT,

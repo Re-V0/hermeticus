@@ -29,6 +29,7 @@ the shell is disabled; commands never run unsandboxed.
 """
 from __future__ import annotations
 
+import functools
 import os
 import pwd
 import shutil
@@ -194,11 +195,12 @@ def _regex_literal(s: str) -> str | None:
 
 
 def seatbelt_profile(root: Path, mode: str, git_write: bool, scratch: Path, extra=(), ro=(),
-                     gits=(), hidden=MAC_HIDDEN, home_dirs=()) -> str:
+                     gits=(), hidden=MAC_HIDDEN, home_dirs=(), new_git: bool = False) -> str:
     """The sandbox-exec profile for one workspace. Later rules win over earlier ones, so it reads as:
     deny everything; allow reading the system; take away homes, drives and shared temp dirs; give
     back the workspace, /add-dir and toolchains read-only, then the workspace and scratch writable;
-    finally take .git away from writing again."""
+    finally take .git away from writing again. new_git: a new nested .git may be created (the user's
+    own commands; the project's and existing nested ones stay read-only)."""
     rules = ["(version 1)", "(deny default)",
              "(allow process-exec)", "(allow process-fork)",
              "(allow signal (target same-sandbox))", "(allow process-info* (target same-sandbox))",
@@ -217,13 +219,36 @@ def seatbelt_profile(root: Path, mode: str, git_write: bool, scratch: Path, extr
     rules.append(f"(allow file-read* file-write-data file-ioctl {devs})")
     if not git_write:
         pats = [f"(subpath {_q(g)})" for g in sorted({root / ".git", *gits})]
-        if (lit := _regex_literal(str(root))) is not None:  # any .git below, any spelling (.GIT is .git here)
-            pats.append(f'(regex #"^{lit}/(.*/)?[.][Gg][Ii][Tt](/|$)")')
+        if (lit := _regex_literal(str(root))) is not None:  # any spelling: .GIT is .git here
+            below = "" if new_git else "(.*/)?"                # the project's own, or any .git below
+            pats.append(f'(regex #"^{lit}/{below}[.][Gg][Ii][Tt](/|$)")')
         rules.append("(deny file-write* " + " ".join(pats) + ")")
     if mode == "net":
         rules += ["(allow network*)", "(allow system-socket)",
                   "(allow mach-lookup " + " ".join(f"(global-name {_q(s)})" for s in NET_SERVICES) + ")"]
     return "\n".join(rules) + "\n"
+
+
+@functools.cache
+def mac_developer_env() -> dict[str, str]:
+    """macOS: /usr/bin/cc, git and friends are xcrun shims, and xcrun keeps a cache in the per-user
+    temp dir, which the shell must not write (the user's own xcrun trusts it). So the shell gets the
+    developer tools' real directories first in PATH and the SDK in SDKROOT, found here, outside."""
+    def ask(*argv: str) -> str:
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return r.stdout.strip() if r.returncode == 0 else ""
+    dev = ask("/usr/bin/xcode-select", "-p")
+    if not dev or not Path(dev).is_dir():
+        return {}
+    bins = [d for d in (Path(dev, "Toolchains/XcodeDefault.xctoolchain/usr/bin"), Path(dev, "usr/bin"))
+            if d.is_dir()]
+    env = {"DEVELOPER_DIR": dev, "PATH": ":".join(map(str, bins))} if bins else {"DEVELOPER_DIR": dev}
+    if sdk := ask("/usr/bin/xcrun", "--show-sdk-path"):
+        env["SDKROOT"] = sdk
+    return env
 
 
 class Sandbox:
@@ -345,10 +370,12 @@ class Sandbox:
         return full.is_relative_to(self.root) or (read and any(full.is_relative_to(e) for e in self.extra))
 
     # ---- shell ----
-    def command(self, cmd: str) -> list[str]:
+    def command(self, cmd: str, new_git: bool = False) -> list[str]:
+        """new_git: the user's own command, which may create a nested repository (macOS blocks that
+        up front; on Linux the agent's new .git dirs are removed afterwards instead)."""
         if why := self.problem(retry=True):
             raise SandboxError(f"the shell is disabled: {why}")
-        return self.argv(cmd)
+        return self.argv(cmd, new_git)
 
     def shell(self) -> str:
         """bash when the sandbox can see one, else /bin/sh (Alpine; NixOS has bash only in its profile)."""
@@ -358,10 +385,10 @@ class Sandbox:
                 return c
         return "/bin/sh"
 
-    def argv(self, cmd: str) -> list[str]:
+    def argv(self, cmd: str, new_git: bool = False) -> list[str]:
         """The command line for a shell command (see the module docstring for what it exposes)."""
         if self.kind == "sandbox-exec":
-            return self._seatbelt_argv(cmd)
+            return self._seatbelt_argv(cmd, new_git)
         home = Path.home()
         args = [str(self.runner)]
         for d in SYSTEM_RO:
@@ -412,7 +439,7 @@ class Sandbox:
         args += ["--chdir", str(self.root)]
         return args + [self.shell(), "-c", cmd]
 
-    def _seatbelt_argv(self, cmd: str) -> list[str]:
+    def _seatbelt_argv(self, cmd: str, new_git: bool = False) -> list[str]:
         if not self.git_write and self.nested is None:
             self.nested = git_dirs(self.root)
         ro = []
@@ -421,7 +448,7 @@ class Sandbox:
             if src.exists() and not src.resolve().is_relative_to(self.root):
                 ro.append(src.resolve())
         profile = seatbelt_profile(self.root, self.mode, self.git_write, self.scratch, self.extra, ro,
-                                   self.nested or (), MAC_HIDDEN, sorted(homes()))
+                                   self.nested or (), MAC_HIDDEN, sorted(homes()), new_git)
         shell = "/bin/bash" if os.access("/bin/bash", os.X_OK) else "/bin/sh"
         return [str(self.runner), "-p", profile, shell, "-c", cmd]
 
@@ -432,6 +459,10 @@ class Sandbox:
         home, tmp = str(Path.home()), "/tmp"
         if self.kind == "sandbox-exec":                  # the real home and /tmp are not readable there
             home, tmp = str(self.scratch / "home"), str(self.scratch / "tmp")
+            dev = mac_developer_env()
+            env.update({k: v for k, v in dev.items() if k != "PATH"})
+            if dev.get("PATH"):
+                env["PATH"] = dev["PATH"] + ":" + env.get("PATH", "/usr/bin:/bin")
         env.update(HOME=home, TERM="dumb", NO_COLOR="1", PAGER="cat", GIT_PAGER="cat",
                    TMPDIR=tmp, PWD=str(self.root))
         return env
