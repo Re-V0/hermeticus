@@ -1,7 +1,7 @@
 # Local Arch/CachyOS package for Hermeticus.
 # Build with ./build.sh (it creates the source tarball from the working tree and runs makepkg).
 pkgname=hermeticus
-pkgver=0.10.0
+pkgver=0.10.1
 pkgrel=1
 pkgdesc="Token-frugal terminal coding agent for local llama.cpp models (sandboxed, Claude Code-style TUI)"
 arch=('any')
