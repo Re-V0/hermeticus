@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import requires_bwrap
 
 import hermeticus
 
@@ -130,6 +131,7 @@ def test_todo_becomes_a_plan_and_files_are_attached(editor, ws):
     assert any(m.get("id") for m in sent)
 
 
+@requires_bwrap                       # the turn waits in the agent's shell (sleep): no shell, no wait
 def test_cancel_stops_the_turn(server, tmp_path, ws):
     e = Editor(server, tmp_path, answers=("y",))
     try:
