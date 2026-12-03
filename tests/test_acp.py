@@ -153,7 +153,7 @@ def test_home_as_project_and_unknown_methods_are_errors(editor):
     editor.call("initialize", {"protocolVersion": 1})
     r = editor.call("session/new", {"cwd": str(Path.home()), "mcpServers": []})
     assert r["error"]["code"] == -32602
-    assert editor.call("session/load", {"sessionId": "nope", "cwd": "/", "mcpServers": []})["error"]["code"] == -32002
+    assert editor.call("session/load", {"sessionId": "../x", "cwd": "/", "mcpServers": []})["error"]["code"] == -32602
     assert editor.call("session/fork", {"sessionId": "x"})["error"]["code"] == -32601
 
 
@@ -229,6 +229,36 @@ def test_a_thread_comes_back_with_its_history_and_cache(server, tmp_path, ws):
         assert any("Done" in u["content"]["text"] for u in e.updates("agent_message_chunk"))
         e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "look around"}]}, timeout=30)
         assert any("prompt cache restored" in u["content"]["text"] for u in e.updates("agent_thought_chunk"))
+    finally:
+        e.close()
+
+
+def test_a_thread_never_saved_opens_empty_and_a_failed_turn_is_kept(server, tmp_path, ws):
+    """Zed remembers every thread it opened. One Hermeticus never wrote (nothing said, or the first turn
+    failed) must still open, or Zed shows 'Failed to Launch' each time the panel comes up."""
+    e = Editor(server, tmp_path)
+    try:
+        e.call("initialize", {"protocolVersion": 1})
+        r = e.call("session/load", {"sessionId": "20261203-024511", "cwd": str(ws), "mcpServers": []})
+        assert "error" not in r and r["result"]["modes"]["currentModeId"] == "ask"
+        r = e.call("session/prompt", {"sessionId": "20261203-024511",
+                                      "prompt": [{"type": "text", "text": "look around"}]}, timeout=30)
+        assert r["result"]["stopReason"] == "end_turn"
+    finally:
+        e.close()
+    assert (tmp_path / "data" / "hermeticus" / "sessions" / "20261203-024511.json").is_file()
+
+    e = Editor("http://127.0.0.1:1", tmp_path)                   # no model server: the turn fails
+    try:
+        e.call("initialize", {"protocolVersion": 1})
+        sid = e.call("session/new", {"cwd": str(ws), "mcpServers": []})["result"]["sessionId"]
+        e.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "hi there"}]})
+    finally:
+        e.close()
+    e = Editor(server, tmp_path)
+    try:
+        e.call("initialize", {"protocolVersion": 1})
+        assert "result" in e.call("session/load", {"sessionId": sid, "cwd": str(ws), "mcpServers": []})
     finally:
         e.close()
 

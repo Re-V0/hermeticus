@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -576,18 +577,23 @@ class Connection:
                 self.announce_commands(s)
             elif method == "session/load":
                 sid = str(p.get("sessionId", ""))
-                path = DATA_DIR / "sessions" / f"{sid}.json"
-                if "/" in sid or not path.is_file():
-                    self.reply(mid, error=(-32002, f"no saved Hermeticus session {sid}"))
+                if not re.fullmatch(r"[\w.-]{1,100}", sid) or sid.startswith("."):
+                    self.reply(mid, error=(-32602, f"not a Hermeticus session id: {sid!r}"))
                     return
+                path = DATA_DIR / "sessions" / f"{sid}.json"
                 try:
                     s = Session(self, sid, p.get("cwd") or ".")
-                    s.agent.load(path)                    # moves to the session's own directory
+                    if path.is_file():
+                        s.agent.load(path)                # moves to the session's own directory
+                        s.kv_pending = True
+                    else:
+                        # Zed keeps threads Hermeticus never wrote (nothing was said yet, or the first
+                        # turn failed): open it empty under the same id instead of failing every time
+                        log(f"session {sid} was never saved: starting it empty")
                 except (SandboxError, OSError, ValueError, KeyError) as e:
                     self.reply(mid, error=(-32602, f"cannot load {sid}: {e}"))
                     return
                 s.agent.session_file = path
-                s.kv_pending = True
                 self.sessions[sid] = s
                 s.replay()
                 self.reply(mid, {"modes": self.modes(s)})
@@ -618,6 +624,7 @@ class Connection:
                 finally:
                     s.task = None
                     s.calls.clear()
+                    s.agent.save()                        # also a failed turn: the thread must load later
                 self.reply(mid, {"stopReason": reason})
             elif method == "session/cancel":
                 s = self.sessions.get(p.get("sessionId", ""))
