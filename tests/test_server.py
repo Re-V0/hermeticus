@@ -161,9 +161,9 @@ def test_tui_falls_back_to_a_running_server_and_lists_it(ws, llama_proc, ollama,
     async def main():
         app = HermeticusApp(Config(url=dead, workdir=str(ws)))
         async with app.run_test(size=(150, 44)) as pilot:
-            for _ in range(40):
+            for _ in range(80):                       # online first, then the view learns the pid
                 await pilot.pause(0.1)
-                if app.online:
+                if app.online and app.detected:
                     break
             assert app.online and app.cfg.url == f"http://127.0.0.1:{port}"
             assert app.detected and app.detected.pid == proc.pid
