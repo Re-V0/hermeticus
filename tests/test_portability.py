@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import requires_bwrap
+from conftest import linux_only, requires_sandbox
 from hermeticus import config, sandbox, server as srv
 from hermeticus.config import Config
 from hermeticus.llm import LlamaClient
@@ -75,7 +75,8 @@ def test_symlinked_home_is_hidden_too():
     assert "TOPSECRET" not in out and "DONE" in out, out
 
 
-@requires_bwrap
+@requires_sandbox
+@linux_only
 def test_var_is_not_readable(ws):
     out = asyncio.run(Tools(Sandbox(ws), 4000, 20).t_bash("ls /var /var/log /var/tmp; ls -A /var/lib; touch /var/tmp/x && echo OK"))
     assert "pacman.log" not in out and "systemd" not in out and "OK" in out

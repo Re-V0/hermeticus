@@ -20,8 +20,12 @@ Shell: bubblewrap with a minimal view of the system:
     (a writable .git/config or hook would run code OUTSIDE the sandbox on your next git command);
   * environment is cleared (no API keys or tokens leak) and only a small whitelist is passed;
   * all namespaces are unshared; network only in 'net' mode.
-There is deliberately no "off" mode. Where bubblewrap is missing or cannot create namespaces, the
-shell is disabled; commands never run unsandboxed.
+macOS has no bubblewrap: there the shell runs under sandbox-exec with a Seatbelt profile written
+for the workspace (see seatbelt_profile): the system is readable, but home directories, other
+users, other drives and the shared temp dirs are not; the workspace (its .git read-only) and a
+private scratch HOME/TMPDIR are the only writable places; no network outside 'net' mode.
+There is deliberately no "off" mode. Where neither works (FreeBSD, a Linux without user namespaces),
+the shell is disabled; commands never run unsandboxed.
 """
 from __future__ import annotations
 
@@ -30,6 +34,8 @@ import pwd
 import shutil
 import subprocess
 import sys
+import tempfile
+import weakref
 from pathlib import Path
 
 MODES = ("strict", "net")
@@ -47,6 +53,16 @@ DEFAULT_RO_PATHS = ("~/.cargo/bin", "~/.cargo/registry", "~/.rustup", "~/.local/
 ENV_KEEP = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "SHELL", "TZ", "CARGO_HOME",
             "RUSTUP_HOME", "GOPATH", "JAVA_HOME", "VIRTUAL_ENV")
 PROTECTED = (".git",)        # never writable by file tools (see module docstring)
+SEATBELT = "/usr/bin/sandbox-exec"
+# macOS services a shell and its tools need: user and group lookups, logging, notifications, temp dirs
+MACH_SERVICES = ("com.apple.system.opendirectoryd.libinfo", "com.apple.system.opendirectoryd.membership",
+                 "com.apple.system.notification_center", "com.apple.system.logger", "com.apple.logd",
+                 "com.apple.diagnosticd", "com.apple.bsd.dirhelper", "com.apple.cfprefsd.daemon",
+                 "com.apple.cfprefsd.agent", "com.apple.system.DirectoryService.libinfo_v1")
+NET_SERVICES = ("com.apple.trustd.agent", "com.apple.trustd", "com.apple.SecurityServer",
+                "com.apple.SystemConfiguration.configd", "com.apple.dnssd.service", "com.apple.mDNSResponder")
+# never readable from the shell on macOS (the workspace, /add-dir and the toolchain dirs are let back in)
+MAC_HIDDEN = ("/Users", "/Volumes", "/private/var/folders", "/private/tmp", "/private/var/tmp", "/cores")
 
 
 class SandboxError(Exception):
@@ -125,6 +141,8 @@ def opt_dirs(base: str = "/opt") -> list[Path]:
 
 def install_hint(os_release: str = "/etc/os-release") -> str:
     """How to install bubblewrap on this system."""
+    if sys.platform == "darwin":
+        return f"macOS normally has {SEATBELT}; without it the agent works without a shell (file tools still do)"
     if sys.platform != "linux":
         return "it exists only for Linux, so on this system the agent works without a shell (file tools still do)"
     ids = ""
@@ -159,6 +177,55 @@ def explain(stderr: str) -> str:
     return f"bwrap does not work here ({err})"
 
 
+def _q(p) -> str:
+    """A string in Seatbelt's profile language."""
+    return '"' + str(p).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _regex_literal(s: str) -> str | None:
+    """A path as a POSIX regex matching only itself (special characters in brackets); None when the
+    path holds characters that cannot be written that way (they are left to the subpath rules)."""
+    out = []
+    for c in s:
+        if c in '"\\^]\n':
+            return None
+        out.append(f"[{c}]" if c in ".[()*+?{}|$" else c)
+    return "".join(out)
+
+
+def seatbelt_profile(root: Path, mode: str, git_write: bool, scratch: Path, extra=(), ro=(),
+                     gits=(), hidden=MAC_HIDDEN, home_dirs=()) -> str:
+    """The sandbox-exec profile for one workspace. Later rules win over earlier ones, so it reads as:
+    deny everything; allow reading the system; take away homes, drives and shared temp dirs; give
+    back the workspace, /add-dir and toolchains read-only, then the workspace and scratch writable;
+    finally take .git away from writing again."""
+    rules = ["(version 1)", "(deny default)",
+             "(allow process-exec)", "(allow process-fork)",
+             "(allow signal (target same-sandbox))", "(allow process-info* (target same-sandbox))",
+             "(allow sysctl-read)", "(allow user-preference-read)", "(allow ipc-posix-sem)",
+             "(allow ipc-posix-shm-read* ipc-posix-shm-write-data)", "(allow pseudo-tty)",
+             "(allow mach-lookup " + " ".join(f"(global-name {_q(s)})" for s in MACH_SERVICES) + ")",
+             "(allow file-read*)"]
+    deny = [*hidden, *home_dirs]
+    rules.append("(deny file-read* " + " ".join(f"(subpath {_q(d)})" for d in deny) + ")")
+    rules.append("(allow file-read-metadata)")              # stat() on the way to the workspace
+    readable = [*ro, *extra]
+    if readable:
+        rules.append("(allow file-read* " + " ".join(f"(subpath {_q(d)})" for d in readable) + ")")
+    rules.append(f"(allow file-read* file-write* (subpath {_q(root)}) (subpath {_q(scratch)}))")
+    devs = " ".join(f"(literal {_q(d)})" for d in ("/dev/null", "/dev/zero", "/dev/tty", "/dev/dtracehelper"))
+    rules.append(f"(allow file-read* file-write-data file-ioctl {devs})")
+    if not git_write:
+        pats = [f"(subpath {_q(g)})" for g in sorted({root / ".git", *gits})]
+        if (lit := _regex_literal(str(root))) is not None:  # any .git below, any spelling (.GIT is .git here)
+            pats.append(f'(regex #"^{lit}/(.*/)?[.][Gg][Ii][Tt](/|$)")')
+        rules.append("(deny file-write* " + " ".join(pats) + ")")
+    if mode == "net":
+        rules += ["(allow network*)", "(allow system-socket)",
+                  "(allow mach-lookup " + " ".join(f"(global-name {_q(s)})" for s in NET_SERVICES) + ")"]
+    return "\n".join(rules) + "\n"
+
+
 class Sandbox:
     def __init__(self, root: Path, mode: str = "strict", git_write: bool = False,
                  ro_paths: tuple[str, ...] | list[str] = DEFAULT_RO_PATHS):
@@ -171,27 +238,53 @@ class Sandbox:
         self.git_write = git_write
         self.ro_paths = ro_paths
         self.extra: list[Path] = []          # /add-dir: extra directories the agent may READ (never write)
-        self.bwrap = shutil.which("bwrap")
+        # the program that confines the shell: bwrap on Linux, sandbox-exec on macOS, none elsewhere
+        if sys.platform == "darwin":
+            self.kind = "sandbox-exec"
+            self.runner = SEATBELT if os.access(SEATBELT, os.X_OK) else None
+        else:
+            self.kind = "bwrap"
+            self.runner = shutil.which("bwrap") if sys.platform.startswith("linux") else None
         self._probe: str | None = None       # result of the trial run: None = not tried, "" = works
         self.nested: set[Path] | None = None  # .git of nested repositories that were there before (read-only)
+        self._scratch: Path | None = None    # macOS: the shell's own HOME and TMPDIR
+
+    @property
+    def scratch(self) -> Path:
+        """macOS: a private HOME and TMPDIR for the shell, removed with the sandbox (Linux uses tmpfs)."""
+        if self._scratch is None:
+            d = Path(tempfile.mkdtemp(prefix="hermeticus-sandbox-")).resolve()
+            (d / "home").mkdir()
+            (d / "tmp").mkdir()
+            weakref.finalize(self, shutil.rmtree, str(d), True)
+            self._scratch = d
+        return self._scratch
 
     def problem(self, retry: bool = False) -> str:
         """Why shell commands cannot run here, or ''. The sandbox is tried once for real: an installed
         bwrap still fails where the system blocks user namespaces."""
-        if not self.bwrap:
+        if not self.runner:
+            if self.kind == "sandbox-exec":
+                return f"sandbox-exec is missing; {install_hint()}"
             return f"bubblewrap (bwrap) is not installed; {install_hint()}"
         if self._probe is None or (retry and self._probe):
             try:
                 r = subprocess.run(self.argv("exit 0"), capture_output=True, text=True, errors="replace",
                                    timeout=10, env=self.env(), cwd=self.root, stdin=subprocess.DEVNULL)
-                self._probe = "" if r.returncode == 0 else explain(r.stderr)
+                if r.returncode == 0:
+                    self._probe = ""
+                elif self.kind == "sandbox-exec":
+                    err = (r.stderr.strip().splitlines() or ["failed"])[-1]
+                    self._probe = f"sandbox-exec does not work here ({err})"
+                else:
+                    self._probe = explain(r.stderr)
             except (OSError, subprocess.SubprocessError) as e:
-                self._probe = f"bwrap does not work here ({e})"
+                self._probe = f"{self.kind} does not work here ({e})"
         return self._probe
 
     def describe(self) -> str:
         base = self.mode if not self.problem() else \
-            f"{self.mode} ({'no bwrap' if not self.bwrap else 'bwrap blocked by the system'}: shell disabled)"
+            f"{self.mode} ({f'no {self.kind}' if not self.runner else f'{self.kind} blocked by the system'}: shell disabled)"
         return base + (f" + {len(self.extra)} read-only dir{'s' * (len(self.extra) != 1)}" if self.extra else "")
 
     def add_ro(self, p: str | Path) -> Path:
@@ -266,9 +359,11 @@ class Sandbox:
         return "/bin/sh"
 
     def argv(self, cmd: str) -> list[str]:
-        """The bwrap command line for a shell command (see the module docstring for what it exposes)."""
+        """The command line for a shell command (see the module docstring for what it exposes)."""
+        if self.kind == "sandbox-exec":
+            return self._seatbelt_argv(cmd)
         home = Path.home()
-        args = [str(self.bwrap)]
+        args = [str(self.runner)]
         for d in SYSTEM_RO:
             if Path(d).is_dir():
                 args += ["--ro-bind", d, d]
@@ -317,10 +412,26 @@ class Sandbox:
         args += ["--chdir", str(self.root)]
         return args + [self.shell(), "-c", cmd]
 
+    def _seatbelt_argv(self, cmd: str) -> list[str]:
+        if not self.git_write and self.nested is None:
+            self.nested = git_dirs(self.root)
+        ro = []
+        for r in self.ro_paths:
+            src = Path(r).expanduser()
+            if src.exists() and not src.resolve().is_relative_to(self.root):
+                ro.append(src.resolve())
+        profile = seatbelt_profile(self.root, self.mode, self.git_write, self.scratch, self.extra, ro,
+                                   self.nested or (), MAC_HIDDEN, sorted(homes()))
+        shell = "/bin/bash" if os.access("/bin/bash", os.X_OK) else "/bin/sh"
+        return [str(self.runner), "-p", profile, shell, "-c", cmd]
+
     def env(self) -> dict[str, str]:
         """Whitelisted environment. Also used for the bwrap process itself: bwrap's own init becomes
         PID 1 in the sandbox, and /proc/1/environ would otherwise expose the parent's full env."""
         env = {k: os.environ[k] for k in ENV_KEEP if k in os.environ}
-        env.update(HOME=str(Path.home()), TERM="dumb", NO_COLOR="1", PAGER="cat", GIT_PAGER="cat",
-                   TMPDIR="/tmp", PWD=str(self.root))
+        home, tmp = str(Path.home()), "/tmp"
+        if self.kind == "sandbox-exec":                  # the real home and /tmp are not readable there
+            home, tmp = str(self.scratch / "home"), str(self.scratch / "tmp")
+        env.update(HOME=home, TERM="dumb", NO_COLOR="1", PAGER="cat", GIT_PAGER="cat",
+                   TMPDIR=tmp, PWD=str(self.root))
         return env

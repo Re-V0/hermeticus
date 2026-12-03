@@ -10,7 +10,7 @@ import json
 
 import mock_server
 import pytest
-from conftest import requires_bwrap
+from conftest import requires_sandbox
 
 from hermeticus.agent import Agent
 from hermeticus.config import Config
@@ -88,7 +88,7 @@ def test_undo_restores_files_and_messages(ws, server):
     assert not (ws / "hello.txt").exists() and len(a.messages) == n
 
 
-@requires_bwrap
+@requires_sandbox
 def test_cancel_mid_tool_leaves_no_dangling_call(ws, server):
     a, _ = make(ws, server, approve="auto")
 
@@ -143,7 +143,7 @@ def test_remember_appends_agents_md(ws, server):
     assert (ws / "AGENTS.md").read_text() == "- use tabs\n- no emojis\n"
 
 
-@requires_bwrap
+@requires_sandbox
 def test_chdir_moves_the_sandbox_and_parks_the_session(ws, server, tmp_path):
     from pathlib import Path
 

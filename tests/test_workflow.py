@@ -12,7 +12,7 @@ import subprocess
 
 import mock_server
 import pytest
-from conftest import requires_bwrap
+from conftest import requires_sandbox
 
 from hermeticus import hooks as hooks_mod
 from hermeticus import server as srv
@@ -103,7 +103,7 @@ def run(t, name, **args):
 
 def test_diagnostics_in_process_checks(ws):
     t = Tools(Sandbox(ws), 4000, 20)
-    t.sb.bwrap = None                                     # force the in-process fallbacks
+    t.sb.runner = None                                     # force the in-process fallbacks
     r = asyncio.run(t.diagnose((lambda p: (p.write_text("def f(:\n"), p)[1])(ws / "bad.py")))
     assert r.startswith("[check: python syntax] bad.py:1")
     assert asyncio.run(t.diagnose((lambda p: (p.write_text("x = 1\n"), p)[1])(ws / "ok.py"))) == \
@@ -114,7 +114,7 @@ def test_diagnostics_in_process_checks(ws):
     assert asyncio.run(t.diagnose(ws / "bad.py")) == ""
 
 
-@requires_bwrap
+@requires_sandbox
 @pytest.mark.skipif(not shutil.which("gcc"), reason="gcc not installed")
 def test_edit_result_carries_compiler_errors(ws, server):
     a = Agent(Config(url=server, workdir=str(ws), lsp=False), UI())
@@ -141,7 +141,7 @@ feedback = true
 """
 
 
-@requires_bwrap
+@requires_sandbox
 def test_hooks_run_in_the_sandbox_and_need_trust_for_projects(ws, server):
     (ws / ".hermeticus").mkdir()
     (ws / ".hermeticus" / "hooks.toml").write_text(HOOKS)
@@ -161,7 +161,7 @@ def test_hooks_run_in_the_sandbox_and_need_trust_for_projects(ws, server):
     assert Agent(Config(url=server, workdir=str(ws)), UI()).hooks.pending_trust
 
 
-@requires_bwrap
+@requires_sandbox
 def test_after_turn_feedback_goes_back_to_the_agent_twice_at_most(ws, server, tmp_path, monkeypatch):
     cfg_dir = tmp_path / "xdg-config" / "hermeticus"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -260,7 +260,7 @@ def test_diff_outside_git_lists_session_changes(ws, server):
     asyncio.run(main())
 
 
-@requires_bwrap
+@requires_sandbox
 def test_plan_mode_blocks_read_only_commands_that_write(ws, server):
     """sort -o, git diff --output and friends looked read-only to plan mode and to approvals."""
     (ws / "in.txt").write_text("b\na\n")

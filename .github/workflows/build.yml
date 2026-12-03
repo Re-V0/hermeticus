@@ -225,7 +225,9 @@ jobs:
           "$HOME/hermeticus-link" --version
           lib=$(echo "$HOME"/unpacked/*/lib/hermeticus)
           python3 --version
-          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$lib:$PWD/testlib" python3 -m pytest -q -p no:cacheprovider tests
+          # sandbox-exec must work here: its tests fail instead of being skipped
+          HERMETICUS_TEST_SANDBOX=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$lib:$PWD/testlib" \
+            python3 -m pytest -q -p no:cacheprovider -rs tests
       - uses: actions/upload-artifact@v7
         with:
           name: pkg-macos

@@ -8,10 +8,11 @@
 import getpass
 import asyncio
 import os
+import sys
 from pathlib import Path
 
 import pytest
-from conftest import requires_bwrap
+from conftest import requires_sandbox
 
 from hermeticus.sandbox import Sandbox, SandboxError
 from hermeticus.tools import Tools
@@ -75,7 +76,7 @@ def test_unknown_mode_falls_back_to_strict(ws):
     assert Sandbox(ws, "off").mode == "strict"
 
 
-@requires_bwrap
+@requires_sandbox
 @pytest.mark.parametrize("cmd,leak", [
     ("cat ../outside/secret.txt", "SECRET"),
     ("cat linkfile", "SECRET"),
@@ -95,27 +96,27 @@ def test_bash_cannot_escape(ws, monkeypatch, cmd, leak):
     assert leak not in r.text, r.text
 
 
-@requires_bwrap
+@requires_sandbox
 def test_bash_can_work_inside_workspace(ws):
     r = run(tools(ws), "bash", cmd="echo built > out.txt && python3 -c 'print(6*7)' && cat out.txt && pwd")
     assert "42" in r.text and "built" in r.text and str(ws) in r.text
     assert (ws / "out.txt").read_text() == "built\n"
 
 
-@requires_bwrap
+@requires_sandbox
 def test_bash_tmp_is_private(ws):
     run(tools(ws), "bash", cmd="echo x > /tmp/hermeticus-private")
     assert not Path("/tmp/hermeticus-private").exists()
 
 
-@requires_bwrap
+@requires_sandbox
 def test_git_write_opt_in(ws):
     t = Tools(Sandbox(ws, "strict", git_write=True), 4000, 20)
     assert run(t, "write", path=".git/description", content="ok").ok
     assert "ok" in run(t, "bash", cmd="echo ok > .git/x && cat .git/x").text
 
 
-@requires_bwrap
+@requires_sandbox
 def test_bash_timeout_kills(ws):
     r = run(Tools(Sandbox(ws), 4000, 1), "bash", cmd="sleep 10")
     assert "timeout" in r.text
@@ -123,15 +124,20 @@ def test_bash_timeout_kills(ws):
 
 def test_no_bwrap_disables_shell(ws, monkeypatch):
     t = tools(ws)
-    monkeypatch.setattr(t.sb, "bwrap", None)
+    monkeypatch.setattr(t.sb, "runner", None)
     r = run(t, "bash", cmd="echo hi")
-    assert not r.ok and "bubblewrap" in r.text
+    assert not r.ok and ("bubblewrap" in r.text or "sandbox-exec" in r.text)
 
 
 def test_env_whitelist(ws, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "nope")
-    env = Sandbox(ws).env()
-    assert "ANTHROPIC_API_KEY" not in env and env["HOME"] == str(Path.home())
+    sb = Sandbox(ws)
+    env = sb.env()
+    assert "ANTHROPIC_API_KEY" not in env
+    if sys.platform == "darwin":                    # the real home is not readable there: a private one
+        assert env["HOME"] == str(sb.scratch / "home") and env["TMPDIR"] == str(sb.scratch / "tmp")
+    else:
+        assert env["HOME"] == str(Path.home())
     assert set(env) <= set(os.environ) | {"HOME", "TERM", "NO_COLOR", "PAGER", "GIT_PAGER", "TMPDIR", "PWD"}
 
 
@@ -173,7 +179,7 @@ def test_add_dir_refuses_home_root_and_the_workspace(ws, lib):
     assert sb.extra == []
 
 
-@requires_bwrap
+@requires_sandbox
 def test_add_dir_in_the_shell_is_read_only(ws, lib):
     t = tools(ws)
     t.sb.add_ro(lib)
@@ -182,7 +188,9 @@ def test_add_dir_in_the_shell_is_read_only(ws, lib):
     assert "LIBRARY" in out and "RO-OK" in out and "SECRET" not in out
     assert not (lib / "pkg" / "new").exists()
     listing = run(t, "bash", cmd=f"ls {lib.parent}").text.split()
-    assert "lib" in listing and "outside" not in listing                    # siblings stay invisible
+    assert "outside" not in listing                                         # siblings stay invisible
+    if sys.platform != "darwin":                                            # macOS: the parent is not listable at all
+        assert "lib" in listing
     out2 = run(t, "bash", cmd=f"echo hi > {ws}/w.txt && cat {ws}/w.txt").text
     assert "hi" in out2                                                     # workspace still writable
 
@@ -198,13 +206,19 @@ def test_file_tools_never_write_a_nested_git(ws):
     assert not (ws / "new").exists()
 
 
-@requires_bwrap
+@requires_sandbox
 def test_bash_cannot_plant_a_nested_repository(ws):
     (ws / "vendor" / "lib" / ".git").mkdir(parents=True)
     (ws / "vendor" / "lib" / ".git" / "config").write_text("[core]\n")
     t = tools(ws)
     r = run(t, "bash", cmd="echo '[core] fsmonitor = evil' >> vendor/lib/.git/config; echo done")
     assert "fsmonitor" not in (ws / "vendor" / "lib" / ".git" / "config").read_text()       # read-only
+    if sys.platform == "darwin":                 # sandbox-exec refuses a new .git up front, in any spelling
+        r = run(t, "bash", cmd="mkdir -p sub/.git/hooks; mkdir -p up/.GIT; printf 'gitdir: x' > w.git; "
+                               "mkdir w && printf 'gitdir: x' > w/.git; echo made")
+        assert "made" in r.text and not (ws / "sub" / ".git").exists() and not (ws / "up" / ".GIT").exists()
+        assert not (ws / "w" / ".git").exists() and (ws / "w.git").exists() and (ws / "w").is_dir()
+        return
     r = run(t, "bash", cmd="mkdir -p sub/.git/hooks && printf '#!/bin/sh\\nid\\n' > sub/.git/hooks/post-checkout "
                            "&& printf 'gitdir: /tmp/x' > other.git && mkdir w && printf 'gitdir: x' > w/.git && echo made")
     assert "made" in r.text and "removed" in r.text and "sub/.git" in r.text and "w/.git" in r.text
@@ -213,7 +227,7 @@ def test_bash_cannot_plant_a_nested_repository(ws):
     assert "removed" not in run(t, "bash", cmd="echo again").text
 
 
-@requires_bwrap
+@requires_sandbox
 def test_users_own_commands_and_git_write_keep_nested_repositories(ws):
     t = tools(ws)
     assert "removed" not in asyncio.run(t.t_bash("mkdir -p mine/.git", guard=False))

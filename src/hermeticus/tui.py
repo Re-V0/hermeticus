@@ -921,7 +921,7 @@ class HermeticusApp(App):
             model = f"{escape(si.model)} · {escape(si.ftype)} · {k(si.n_ctx)} ctx · {engine}"
         else:
             model = f"{escape(si.model)} · [dim]OpenAI-compatible server (not llama.cpp)[/]"
-        sandbox = (f"[$success]{ic('lock')} confined to this directory[/] [dim]· shell: bwrap "
+        sandbox = (f"[$success]{ic('lock')} confined to this directory[/] [dim]· shell: {self.agent.sandbox.kind} "
                    f"{self.agent.sandbox.describe()}{' + network' if self.cfg.sandbox == 'net' else ', no network'}[/]")
         return (f"[b $primary]☿[/] [b]Welcome to Hermeticus[/]\n\n"
                 f"  [dim]/help for help, /init to create AGENTS.md[/]\n\n"
@@ -1633,7 +1633,7 @@ class HermeticusApp(App):
         s += [f"[dim]effort[/] {c.effort} [dim]· theme[/] {escape(self.theme)}",
               "", f"[b $secondary]{ic('lock')} Sandbox[/]",
               "[$success]confined[/] [dim]to the workspace[/]",
-              f"[dim]shell[/] bwrap {self.agent.sandbox.describe()} [dim]· net[/] "
+              f"[dim]shell[/] {self.agent.sandbox.kind} {self.agent.sandbox.describe()} [dim]· net[/] "
               f"{'on' if c.sandbox == 'net' else 'off'}",
               f"[dim].git[/] {'writable' if c.git_write else 'read-only'}"]
         self.query_one("#side", Static).update("\n".join(s))
@@ -2274,7 +2274,7 @@ class HermeticusApp(App):
             case "sandbox":
                 if arg in SANDBOX_MODES:
                     self.cfg.sandbox = a.sandbox.mode = arg
-                await self.info(f"sandbox: {a.sandbox.describe()} (strict = bwrap: read-only system, "
+                await self.info(f"sandbox: {a.sandbox.describe()} (strict = {a.sandbox.kind}: read-only system, "
                                 f"writable workspace, no network)")
             case "effort":
                 if arg in EFFORTS:

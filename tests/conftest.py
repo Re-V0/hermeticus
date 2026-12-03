@@ -5,7 +5,6 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -63,18 +62,18 @@ def server():
     srv.shutdown()
 
 
-def _bwrap_problem() -> str:
-    """Why tests that run sandboxed commands cannot run here. HERMETICUS_TEST_BWRAP=1 (CI) runs them
-    anyway, so that a broken sandbox fails instead of being skipped."""
-    if os.environ.get("HERMETICUS_TEST_BWRAP"):
+def _sandbox_problem() -> str:
+    """Why tests that run sandboxed commands cannot run here (no bwrap on Linux, no sandbox-exec on
+    macOS, FreeBSD). HERMETICUS_TEST_BWRAP=1 (CI) runs them anyway, so that a broken sandbox fails
+    instead of being skipped (HERMETICUS_TEST_SANDBOX=1 on macOS)."""
+    if os.environ.get("HERMETICUS_TEST_BWRAP") or os.environ.get("HERMETICUS_TEST_SANDBOX"):
         return ""
-    if not shutil.which("bwrap"):
-        return "bubblewrap not installed"
     import tempfile
     from hermeticus.sandbox import Sandbox
     with tempfile.TemporaryDirectory() as d:
         return Sandbox(Path(d)).problem()
 
 
-_PROBLEM = _bwrap_problem()
-requires_bwrap = pytest.mark.skipif(bool(_PROBLEM), reason=_PROBLEM or "bubblewrap")
+_PROBLEM = _sandbox_problem()
+requires_sandbox = pytest.mark.skipif(bool(_PROBLEM), reason=_PROBLEM or "sandbox")
+linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="checks the Linux (bwrap) layout")

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import requires_bwrap
+from conftest import requires_sandbox
 from hermeticus import lsp
 from hermeticus.sandbox import Sandbox
 from hermeticus.tools import Tools
@@ -21,7 +21,7 @@ def fake(ws, monkeypatch):
     return ws
 
 
-@requires_bwrap
+@requires_sandbox
 def test_errors_come_from_the_language_server(fake):
     async def main():
         t = Tools(Sandbox(fake), 4000, 20)
@@ -38,7 +38,7 @@ def test_errors_come_from_the_language_server(fake):
     asyncio.run(main())
 
 
-@requires_bwrap
+@requires_sandbox
 def test_a_silent_server_falls_back_to_the_plain_check(ws, monkeypatch):
     (ws / "mute.py").write_text("import time\ntime.sleep(60)\n")
     monkeypatch.setattr(lsp, "SERVERS", {(".py",): [["python3", str(ws / "mute.py")]]})
@@ -65,7 +65,7 @@ def test_no_server_means_the_plain_check(ws, monkeypatch):
     asyncio.run(main())
 
 
-@requires_bwrap
+@requires_sandbox
 @pytest.mark.skipif(not shutil.which("clangd"), reason="clangd not installed")
 def test_clangd(ws):
     async def main():
